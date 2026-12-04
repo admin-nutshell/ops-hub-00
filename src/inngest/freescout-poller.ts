@@ -17,6 +17,36 @@ const FS_STATUS_ACTIVE = 1;
 const FS_STATE_PUBLISHED = 2;
 const FS_THREAD_TYPE_CUSTOMER = 1;
 
+// Newest-100 window is picked FIRST (cheap: id + subject), then bodies are read only
+// for conversations not yet in `tickets`. Selecting every body each minute re-downloaded
+// the same ~1.5 MB per run (~2 GB/day of Supabase egress) only to discard it via
+// ON CONFLICT DO NOTHING. Same window and same inserted rows as before.
+export const POLL_CONVERSATIONS_SQL = `
+  WITH recent AS (
+    SELECT c.id, c.subject
+      FROM conversations c
+     WHERE c.status = $3
+       AND c.state  = $4
+     ORDER BY c.id DESC
+     LIMIT 100
+  )
+  SELECT
+    r.id::text AS conv_id,
+    r.subject,
+    (SELECT t.body
+       FROM threads t
+      WHERE t.conversation_id = r.id
+        AND t.type  = $1
+        AND t.state = $2
+      ORDER BY t.id ASC
+      LIMIT 1) AS body
+  FROM recent r
+  WHERE NOT EXISTS (
+    SELECT 1 FROM tickets tk WHERE tk.freescout_conversation_id = r.id
+  )
+  ORDER BY r.id DESC
+`;
+
 export type InsertedTicket = {
   id: string;
   freescout_conversation_id: string;
@@ -62,33 +92,18 @@ export const pollFreeScout = inngest.createFunction(
           STAGING_PROJECT_ID,
         ]);
 
-        // Read active published conversations + first customer thread body.
-        // Polling newest-first (id DESC) so new tickets are caught on each run;
-        // LIMIT 100 guards against runaway scans on large mailboxes.
+        // Read not-yet-ingested conversations from the newest 100 active published ones,
+        // with the first customer thread body (see POLL_CONVERSATIONS_SQL).
         const { rows: convRows } = await client.query<{
           conv_id: string; // pg returns bigint as string
           subject: string;
           body: string | null;
-        }>(
-          `
-          SELECT
-            c.id::text AS conv_id,
-            c.subject,
-            (SELECT t.body
-               FROM threads t
-              WHERE t.conversation_id = c.id
-                AND t.type  = $1
-                AND t.state = $2
-              ORDER BY t.id ASC
-              LIMIT 1) AS body
-          FROM conversations c
-          WHERE c.status = $3
-            AND c.state  = $4
-          ORDER BY c.id DESC
-          LIMIT 100
-        `,
-          [FS_THREAD_TYPE_CUSTOMER, FS_STATE_PUBLISHED, FS_STATUS_ACTIVE, FS_STATE_PUBLISHED]
-        );
+        }>(POLL_CONVERSATIONS_SQL, [
+          FS_THREAD_TYPE_CUSTOMER,
+          FS_STATE_PUBLISHED,
+          FS_STATUS_ACTIVE,
+          FS_STATE_PUBLISHED,
+        ]);
 
         const inserted: InsertedTicket[] = [];
         for (const row of convRows) {
