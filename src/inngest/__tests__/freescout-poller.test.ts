@@ -147,6 +147,22 @@ describe("pollFreeScout dedup logic", () => {
     expect(events[0].data.tenant_id).toBe(STAGING_TENANT_ID);
   });
 
+  it("poll SQL windows the newest 100 first, then excludes already-ingested conversations", async () => {
+    const { POLL_CONVERSATIONS_SQL } = await import("../freescout-poller");
+    const sql = POLL_CONVERSATIONS_SQL.replace(/\s+/g, " ");
+
+    // Window must be chosen before the ingested filter (same candidates as the old query).
+    const windowAt = sql.indexOf("LIMIT 100");
+    const filterAt = sql.indexOf("NOT EXISTS");
+    expect(windowAt).toBeGreaterThan(-1);
+    expect(filterAt).toBeGreaterThan(windowAt);
+    expect(sql).toContain("tk.freescout_conversation_id = r.id");
+
+    // Bodies are only read in the outer select, never for the whole window.
+    const recentCte = sql.slice(0, windowAt);
+    expect(recentCte).not.toContain("t.body");
+  });
+
   it("throws and rolls back when DB query fails", async () => {
     const client = makeClient([
       { rows: [] }, // BEGIN
