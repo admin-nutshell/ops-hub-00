@@ -100,6 +100,13 @@ jobs:
       PROD_URL: "https://ops-hub-prod.inatechshell.ca"
 
     steps:
+      # Needed so scripts/t98-gate.sh and scripts/deploy-health-gate.sh exist on
+      # the runner. Without it the T-98 gate step exits 127 ("No such file") and
+      # every promotion fails before touching prod (broken since T-124, 2026-07-16).
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
       # ── 0. T-124: pre-flight T-98 synthetic-ticket monitor gate ──────────────
       # PROD-AFFECTING CHANGE — new capability-gating logic, flagged explicitly
       # per this task's own scope rule (same posture as T-123's 4b step below).
