@@ -38,20 +38,20 @@ jobs:
 
           # Parse the most recent backup timestamp using Python (available on ubuntu-latest)
           LAST_BACKUP=$(echo "$RESPONSE" | python3 - <<'PYEOF'
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    backups = data.get("backups", [])
-    if not backups:
-        print("NONE")
-        sys.exit(0)
-    latest = sorted(backups, key=lambda x: x.get("inserted_at", ""), reverse=True)[0]
-    print(latest.get("inserted_at", "UNKNOWN"))
-except Exception as e:
-    print(f"PARSE_ERROR:{e}", file=sys.stderr)
-    sys.exit(1)
-PYEOF
-)
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+              backups = data.get("backups", [])
+              if not backups:
+                  print("NONE")
+                  sys.exit(0)
+              latest = sorted(backups, key=lambda x: x.get("inserted_at", ""), reverse=True)[0]
+              print(latest.get("inserted_at", "UNKNOWN"))
+          except Exception as e:
+              print(f"PARSE_ERROR:{e}", file=sys.stderr)
+              sys.exit(1)
+          PYEOF
+          )
 
           if [ "$LAST_BACKUP" = "NONE" ]; then
             echo "::error::No backups found for project $PROJECT_REF"
@@ -67,12 +67,7 @@ PYEOF
           PROJECT_REF: ${{ steps.backup.outputs.project_ref }}
         run: |
           # Convert ISO timestamp to epoch; Python handles the UTC offset portably
-          BACKUP_TS=$(python3 -c "
-from datetime import datetime, timezone
-ts = '${LAST_BACKUP}'
-dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
-print(int(dt.timestamp()))
-")
+          BACKUP_TS=$(python3 -c "from datetime import datetime; print(int(datetime.fromisoformat('${LAST_BACKUP}'.replace('Z', '+00:00')).timestamp()))")
           NOW=$(date +%s)
           AGE_HOURS=$(( (NOW - BACKUP_TS) / 3600 ))
           AGE_MINUTES=$(( (NOW - BACKUP_TS) / 60 % 60 ))
