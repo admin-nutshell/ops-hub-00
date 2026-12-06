@@ -55,7 +55,7 @@ jobs:
               # With point-in-time recovery on, Supabase may list no daily backups and
               # report the newest recovery point here instead.
               latest_unix = (data.get("physical_backup_data") or {}).get("latest_physical_backup_date_unix")
-              if data.get("pitr_enabled") and isinstance(latest_unix, int) and latest_unix > 0:
+              if data.get("pitr_enabled") is True and type(latest_unix) is int and latest_unix > 0:
                   print(datetime.fromtimestamp(latest_unix, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
                   sys.exit(0)
               print("NONE")
@@ -88,6 +88,11 @@ jobs:
           # Convert ISO timestamp to epoch; Python handles the UTC offset portably
           BACKUP_TS=$(python3 -c 'import os; from datetime import datetime; print(int(datetime.fromisoformat(os.environ["LAST_BACKUP"].replace("Z", "+00:00")).timestamp()))')
           NOW=$(date +%s)
+          # A timestamp from the future must not read as a fresh backup (small slack for clock skew)
+          if [ $(( NOW - BACKUP_TS )) -lt -300 ]; then
+            echo "::error::Backup timestamp is in the future: $LAST_BACKUP"
+            exit 1
+          fi
           AGE_HOURS=$(( (NOW - BACKUP_TS) / 3600 ))
           AGE_MINUTES=$(( (NOW - BACKUP_TS) / 60 % 60 ))
           THRESHOLD=25
