@@ -12,10 +12,13 @@ jobs:
   verify-backup:
     name: Check Supabase backup age
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Verify SUPABASE_ACCESS_TOKEN is set
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
-          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
             echo "::error::SUPABASE_ACCESS_TOKEN secret is not set. See FQ-48 for setup instructions."
             exit 1
           fi
@@ -37,24 +40,31 @@ jobs:
           }
 
           # Parse the most recent backup timestamp using Python (available on ubuntu-latest)
-          LAST_BACKUP=$(echo "$RESPONSE" | python3 - <<'PYEOF'
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    backups = data.get("backups", [])
-    if not backups:
-        print("NONE")
-        sys.exit(0)
-    latest = sorted(backups, key=lambda x: x.get("inserted_at", ""), reverse=True)[0]
-    print(latest.get("inserted_at", "UNKNOWN"))
-except Exception as e:
-    print(f"PARSE_ERROR:{e}", file=sys.stderr)
-    sys.exit(1)
-PYEOF
-)
+          LAST_BACKUP=$(RESPONSE="$RESPONSE" python3 - <<'PYEOF'
+          import json, os, sys
+          try:
+              data = json.loads(os.environ["RESPONSE"])
+              backups = data.get("backups", [])
+              if not backups:
+                  print("NONE")
+                  sys.exit(0)
+              latest = sorted(backups, key=lambda x: x.get("inserted_at", ""), reverse=True)[0]
+              print(latest.get("inserted_at", "UNKNOWN"))
+          except Exception as e:
+              print(f"PARSE_ERROR:{e}", file=sys.stderr)
+              sys.exit(1)
+          PYEOF
+          )
 
           if [ "$LAST_BACKUP" = "NONE" ]; then
             echo "::error::No backups found for project $PROJECT_REF"
+            exit 1
+          fi
+
+          # Only accept an ISO-8601 timestamp; anything else (UNKNOWN, multi-line, odd chars) fails here
+          TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})?$'
+          if [[ ! "$LAST_BACKUP" =~ $TS_RE ]]; then
+            echo "::error::Unexpected backup timestamp format"
             exit 1
           fi
 
@@ -67,12 +77,7 @@ PYEOF
           PROJECT_REF: ${{ steps.backup.outputs.project_ref }}
         run: |
           # Convert ISO timestamp to epoch; Python handles the UTC offset portably
-          BACKUP_TS=$(python3 -c "
-from datetime import datetime, timezone
-ts = '${LAST_BACKUP}'
-dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
-print(int(dt.timestamp()))
-")
+          BACKUP_TS=$(python3 -c 'import os; from datetime import datetime; print(int(datetime.fromisoformat(os.environ["LAST_BACKUP"].replace("Z", "+00:00")).timestamp()))')
           NOW=$(date +%s)
           AGE_HOURS=$(( (NOW - BACKUP_TS) / 3600 ))
           AGE_MINUTES=$(( (NOW - BACKUP_TS) / 60 % 60 ))
