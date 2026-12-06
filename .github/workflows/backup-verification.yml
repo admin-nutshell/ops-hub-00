@@ -37,10 +37,10 @@ jobs:
           }
 
           # Parse the most recent backup timestamp using Python (available on ubuntu-latest)
-          LAST_BACKUP=$(echo "$RESPONSE" | python3 - <<'PYEOF'
-          import json, sys
+          LAST_BACKUP=$(RESPONSE="$RESPONSE" python3 - <<'PYEOF'
+          import json, os, sys
           try:
-              data = json.load(sys.stdin)
+              data = json.loads(os.environ["RESPONSE"])
               backups = data.get("backups", [])
               if not backups:
                   print("NONE")
