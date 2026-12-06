@@ -1,6 +1,6 @@
 # Backup Verification
 
-**Automation:** `.github/workflows/verify-backup.yml` — runs monthly (1st of month, 06:00 UTC) + `workflow_dispatch`
+**Automation:** `.github/workflows/backup-verification.yml` — runs daily (06:00 UTC) + `workflow_dispatch`
 **Alert threshold:** backup older than 25 hours → workflow fails → GitHub Actions shows a red run
 **Supabase project:** `yocoljutbiizdbfraapx` (Canada Central)
 
@@ -18,7 +18,7 @@ Supabase free tier creates daily backups and retains them for 7 days. The 25-hou
 
 Each run writes a formatted summary to the GitHub Actions step summary tab:
 
-1. Go to **Actions → Monthly Backup Verification**
+1. Go to **Actions → Daily Backup Verification**
 2. Open any run → click the **verify-backup** job
 3. The summary table shows last backup timestamp, age, and pass/fail status
 
@@ -42,7 +42,7 @@ See FQ-48 for the one-time setup action.
 gh workflow run verify-backup.yml --repo admin-nutshell/ops-hub-00
 ```
 
-Or: GitHub → Actions → Monthly Backup Verification → Run workflow.
+Or: GitHub → Actions → Daily Backup Verification → Run workflow.
 
 ---
 
