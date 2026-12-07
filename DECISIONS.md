@@ -9957,3 +9957,28 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   FreeScout-ingested mailbox (helpdesk@, info@).
 -> docs/adr/0011-dashboard-user-accounts.md (Appendix, "Baseline results (2026-12-07)")
 ```
+
+### 2026-12-07 — ADR-0011 PR 2 applied live; results recorded; PR 3 opened (Tech Lead)
+
+```
+2026-12-07 [Founder] Applied ADR-0011 PR 2 (#604) migrations in the Supabase SQL Editor.
+  The in-transaction self-check passed. Founder-run checks (counts and role lists only):
+  - Pre: (pre-1) owners only postgres + freescout_user; (pre-2) both new table names free;
+    (pre-3) the 12 authenticated policies, roles {authenticated,ops_hub_app}.
+  - After: (a) no rows; (c2) 66/0/0; (d) 24 rows all false; (e) no rows; (f) no rows;
+    (pr2-3) only ops_hub_app SELECT on profiles + dashboard_members;
+    (pr2-5) all 12 policies now {ops_hub_app}.
+  - The C1 exposure (eval_gate_runs project_id IS NULL rows readable by any Supabase
+    user) is closed.
+  - The dashboard still shows the opsadmin prompt and loads.
+  Not run yet, NOT a pass: (b), (g), (j), (f2), (pre-4), pr2-1/2/4/6. (b), (g), (j) and (f2)
+  must pass before the first invite (ADR §6 step 5).
+2026-12-07 [Tech Lead] ADR-0011 PR 3 opened:
+  - provision-dashboard-auth-env.yml: dispatch-only, sets SUPABASE_URL,
+    SUPABASE_PUBLISHABLE_KEY and DASHBOARD_AUTH=off, plus DASHBOARD_PUBLIC_URL on staging
+    only. No redeploy.
+  - check-supabase-auth-settings.yml: daily, public /auth/v1/settings, fails closed.
+  The key is validated as PUBLIC before any write. The prod dashboard UUID is a placeholder
+  (not in the repo) and prod is blocked until it is pinned in a reviewed PR.
+  DASHBOARD_ALLOWED_ORIGINS is deferred to the staging `enforce` step.
+-> docs/adr/0011-dashboard-user-accounts.md ("Results after PR 2 was applied", "PR 3 notes")
