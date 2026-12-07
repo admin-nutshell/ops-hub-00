@@ -41,6 +41,11 @@
 
 begin;
 
+-- Creating the FKs locks auth.users and public.projects. Do not queue behind a
+-- long-running query (and block everyone behind us): give up after 5s; the
+-- transaction then rolls back cleanly and can simply be retried.
+set local lock_timeout = '5s';
+
 -- ---------------------------------------------------------------------------
 -- Helper: current dashboard user from the transaction-local GUC
 -- ---------------------------------------------------------------------------

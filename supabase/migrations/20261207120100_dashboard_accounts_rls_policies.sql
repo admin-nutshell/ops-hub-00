@@ -37,9 +37,10 @@
 
 begin;
 
--- ALTER POLICY / REVOKE take ACCESS EXCLUSIVE-class locks on live tables. Do
--- not queue behind a long-running query (and block everyone behind us): give
--- up after 5s; the transaction then rolls back cleanly and can be retried.
+-- ALTER/DROP/CREATE POLICY and ENABLE ROW LEVEL SECURITY take ACCESS EXCLUSIVE
+-- locks on live tables (REVOKE takes no table-level lock). Do not queue behind
+-- a long-running query (and block everyone behind us): give up after 5s; the
+-- transaction then rolls back cleanly and can be retried.
 set local lock_timeout = '5s';
 
 -- ===========================================================================

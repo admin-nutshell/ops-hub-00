@@ -186,11 +186,15 @@ describe("rls file: grants and policies on the new tables", () => {
       const grantAt = rlsCode.indexOf(`on public.${t} to ops_hub_app`);
       expect(revokeAt).toBeGreaterThanOrEqual(0);
       expect(grantAt).toBeGreaterThan(revokeAt);
+      expect(
+        rlsCode.lastIndexOf(`revoke all on public.${t} from anon, authenticated, ops_hub_app`)
+      ).toBeLessThan(grantAt);
     }
   });
 
-  it("sets a lock_timeout right after begin in the RLS file", () => {
+  it("sets a lock_timeout right after begin in both files", () => {
     expect(rlsCode.startsWith("begin; set local lock_timeout = '5s';")).toBe(true);
+    expect(schemaCode.startsWith("begin; set local lock_timeout = '5s';")).toBe(true);
   });
 
   it("grants no DELETE and no write on dashboard_members", () => {
@@ -454,7 +458,9 @@ describe("post-apply verification and bootstrap files", () => {
     expect(c).toContain("raise exception 'edit the two placeholder values at the top first");
     expect(c).toContain("on conflict (user_id, project_id) do nothing");
     expect(c).toContain("values (v_user_ids[1], v_project_ids[1], 'owner')");
-    expect(c).toContain("and u.email_confirmed_at is not null and u.deleted_at is null");
+    expect(c).toContain(
+      "and u.email_confirmed_at is not null and u.deleted_at is null and (u.banned_until is null or u.banned_until < now())"
+    );
     expect(c).toContain(
       "if v_inserted = 1 then insert into public.audit_log (project_id, tenant_id, actor, action, resource_type, resource_id, payload) values (v_project_ids[1], null, 'founder:sql-editor', 'dashboard_member.granted', 'dashboard_member', v_user_ids[1], jsonb_build_object('role', 'owner'))"
     );
@@ -468,6 +474,9 @@ describe("post-apply verification and bootstrap files", () => {
   it("verification file carries the PR 2 pre-checks (owner inventory, name collision, (e))", () => {
     const c = code(verify);
     expect(c).toContain("group by 1, 2 order by 1, 2");
+    expect(c).toContain(
+      "select pg_get_userbyid(p.proowner) as owner, count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' group by 1 order by 1"
+    );
     expect(c).toContain(
       "select to_regclass('public.profiles') as profiles, to_regclass('public.dashboard_members') as dashboard_members"
     );

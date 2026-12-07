@@ -7,8 +7,9 @@
 --   result. Running the whole file at once shows only the last result.
 --
 -- WHEN:
---   * BEFORE applying PR 2: run the three pre-checks (pre-1), (pre-2),
---     (pre-3) right after the Appendix block; any unexpected result = STOP. Then run
+--   * BEFORE applying PR 2: run the pre-checks (pre-1) to (pre-4) right after
+--     the Appendix block; (pre-1) to (pre-3): any unexpected result = STOP;
+--     (pre-4) is information only. Then run
 --     (a), (b), (e), (f) and save the output (the ADR baseline deliberately
 --     left these for PR 2). Re-run (c2) and (d).
 --   * AFTER applying both migration files: run every query and compare with
@@ -131,7 +132,8 @@ group by 1, 2 order by 1, 2;
 select to_regclass('public.profiles') as profiles, to_regclass('public.dashboard_members') as dashboard_members;
 
 -- (pre-3) the policies naming authenticated: expect EXACTLY these 12 rows, and
--- roles = {ops_hub_app,authenticated} on every row (ALTER POLICY ... TO replaces
+-- roles = exactly these two roles, in any order, on every row:
+-- {ops_hub_app,authenticated} (ALTER POLICY ... TO replaces
 -- the whole role list, so any other role there would be dropped):
 --   agent_cost_events_select, amr_select, audit_log_select, eval_gate_runs_select,
 --   feature_flags_select, kb_articles_select, products_select, projects_select,
@@ -140,6 +142,17 @@ select tablename, policyname, roles, cmd
 from pg_policies
 where schemaname = 'public' and roles && array['anon','authenticated','public']::name[]
 order by 2;
+
+-- (pre-4) owners of functions in public. Expected: postgres only. Any other
+-- owner is INFORMATION ONLY, NOT a stop: the revoke loop skips routines whose
+-- owner's privileges postgres cannot use (with a NOTICE), and anon /
+-- authenticated keep EXECUTE on every existing function through PUBLIC anyway
+-- (ADR-0011 N3); what matters is that none is SECURITY DEFINER, which (g)
+-- and the migration's self-check assert. Record the output.
+select pg_get_userbyid(p.proowner) as owner, count(*)
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public'
+group by 1 order by 1;
 
 -- ===========================================================================
 -- PR 2-specific checks: run AFTER applying (read-only)

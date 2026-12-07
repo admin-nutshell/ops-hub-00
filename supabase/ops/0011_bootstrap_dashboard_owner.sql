@@ -24,7 +24,7 @@
 --
 -- SAFETY:
 --   * Refuses to run while a placeholder is still in place.
---   * Requires exactly one matching CONFIRMED, NOT DELETED auth user and exactly
+--   * Requires exactly one matching CONFIRMED, NOT DELETED, NOT BANNED auth user and exactly
 --     one matching project.
 --   * `on conflict do nothing`: re-running never changes an existing row
 --     (it does NOT re-enable a disabled membership; see the bottom section).
@@ -53,7 +53,8 @@ begin
   from auth.users u
   where lower(u.email) = lower(trim(v_email))
     and u.email_confirmed_at is not null
-    and u.deleted_at is null;
+    and u.deleted_at is null
+    and (u.banned_until is null or u.banned_until < now());
 
   if coalesce(array_length(v_user_ids, 1), 0) <> 1 then
     raise exception 'Expected exactly 1 confirmed, active auth user for that email, found %. Nothing was changed.',
@@ -109,7 +110,8 @@ select count(*) as active_memberships from public.dashboard_members where disabl
 --     from auth.users u, public.projects p
 --    where m.user_id = u.id and m.project_id = p.id
 --      and lower(u.email) = lower(trim(v_email))
---      and u.deleted_at is null
+--      -- a soft-deleted user can still be DISABLED; only re-enable requires an active user
+--      and (v_disable or u.deleted_at is null)
 --      and p.name = trim(v_project_name)
 --      and (m.disabled_at is null) = v_disable
 --   returning m.user_id, m.project_id, m.role into v_user_id, v_project_id, v_role;
