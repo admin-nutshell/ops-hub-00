@@ -83,7 +83,10 @@ jobs:
           # password (DECISIONS.md 2026-07-06 T-68, FOUNDER_QUEUE.md FQ-59).
           DOLLARS=$(printf '%s' "$USERHASH" | tr -cd '$' | wc -c)
           echo "userhash length: ${#USERHASH} (expect ~46), dollar signs: $DOLLARS (expect 3)"
-          echo "password length: ${#DASH_PASSWORD}"
+          if [ "${#DASH_PASSWORD}" -lt 16 ]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD is shorter than 16 characters. Use a longer generated password."
+            exit 1
+          fi
           if [[ "$DASH_PASSWORD" =~ [[:space:]] ]]; then
             echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD contains a space or line break. Re-paste it with nothing before or after."
             exit 1
@@ -138,8 +141,8 @@ jobs:
             exit 1
           fi
           DECODED=$(echo "$CURRENT_B64" | base64 -d)
-          echo "=== Current labels ==="
-          echo "$DECODED"
+          echo "=== Current labels (basicauth.users value withheld) ==="
+          echo "$DECODED" | grep -v "basicauth\.users"
 
           # Coolify emits one router per scheme (http-0-<uuid>, https-0-<uuid> --
           # typically an http->https redirect router PLUS the content-serving
@@ -195,16 +198,21 @@ jobs:
           echo "=== New router/middleware wiring (basicauth.users value withheld) ==="
           echo "$NEW_LABELS" | grep -v "basicauth.users"
           NEW_B64=$(printf '%s' "$NEW_LABELS" | base64 -w 0)
-          echo "new_b64=$NEW_B64" >> "$GITHUB_OUTPUT"
+          # Hand the payload to the PATCH step through a file, NOT a step output:
+          # an output is pasted into the next script by a GitHub expression and printed in the
+          # PUBLIC run log, where its base64 would expose the hash (GitHub masks
+          # only the exact secret string, not an encoding of it).
+          umask 077
+          printf '%s' "$NEW_B64" > "$RUNNER_TEMP/new_labels.b64"
 
       - name: PATCH custom_labels (adds Basic Auth middleware to every router)
         run: |
-          PAYLOAD=$(jq -n --arg labels "${{ steps.labels.outputs.new_b64 }}" '{custom_labels:$labels}')
+          PAYLOAD=$(jq -n --rawfile labels "$RUNNER_TEMP/new_labels.b64" '{custom_labels:$labels}')
           HTTP=$(curl -s --max-time 30 -o /tmp/patch.json -w "%{http_code}" -X PATCH \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
             "$COOLIFY_BASE/applications/$DASHBOARD_UUID" -d "$PAYLOAD")
           echo "PATCH custom_labels -> HTTP $HTTP"
-          [ "$HTTP" = "200" ] || [ "$HTTP" = "201" ] || { echo "::error::PATCH failed"; cat /tmp/patch.json; exit 1; }
+          [ "$HTTP" = "200" ] || [ "$HTTP" = "201" ] || { echo "::error::PATCH failed (HTTP $HTTP): $(jq -r '.message // empty' /tmp/patch.json 2>/dev/null)"; exit 1; }
 
       - name: Stop then start (force container recreation with new labels)
         run: |
@@ -219,8 +227,9 @@ jobs:
 
       - name: BLOCKING verification -- unauthenticated request must be 401
         id: verify401
+        env:
+          FQDN: ${{ steps.fqdn.outputs.fqdn }}
         run: |
-          FQDN="${{ steps.fqdn.outputs.fqdn }}"
           HTTP=000
           for i in $(seq 1 10); do
             HTTP=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$FQDN/") || true
@@ -230,14 +239,15 @@ jobs:
           done
           echo "code=$HTTP" >> "$GITHUB_OUTPUT"
           if [ "$HTTP" != "401" ]; then
-            echo "::error::Expected 401, got $HTTP. Label/hash is mis-applied (commonly the \$ -> \$\$ escaping) or Traefik hasn't picked up the new labels yet -- fix before treating the dashboard as gated."
+            echo "::error::Expected 401, got $HTTP. Label/hash is mis-applied (the hash must be the single-$ form, see the header) or Traefik hasn't picked up the new labels yet -- fix before treating the dashboard as gated."
             exit 1
           fi
           echo "401 confirmed -- dashboard is NOT publicly reachable without credentials."
 
       - name: BLOCKING verification -- authenticated request must be 200 and render real data
+        env:
+          FQDN: ${{ steps.fqdn.outputs.fqdn }}
         run: |
-          FQDN="${{ steps.fqdn.outputs.fqdn }}"
           HTTP=$(curl -sS -o /tmp/authed.html -w '%{http_code}' --max-time 15 -u "opsadmin:$DASH_PASSWORD" "$FQDN/")
           echo "Authenticated $FQDN/ -> HTTP $HTTP"
           if [ "$HTTP" != "200" ]; then
@@ -246,8 +256,6 @@ jobs:
           fi
           BYTES=$(wc -c < /tmp/authed.html)
           echo "Response body: $BYTES bytes"
-          echo "--- First 40 lines (structure only, no secrets expected in dashboard HTML) ---"
-          head -40 /tmp/authed.html || true
           echo ""
           echo "200 confirmed. Manually re-check in a browser that all 4 pillars (queue, pipeline,"
           echo "system health, incidents) render real numbers, not just that the page loads --"
