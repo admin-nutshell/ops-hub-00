@@ -23,6 +23,17 @@ function noComments(yaml: string): string {
     .join("\n");
 }
 
+/** The text of one job's own `env:` block (4-space-indented keys under it). */
+function jobEnvBlock(yaml: string, job: string): string {
+  const header = `\n  ${job}:\n`;
+  const jobStart = yaml.indexOf(header);
+  if (jobStart < 0) return "";
+  const rest = yaml.slice(jobStart + header.length);
+  const head = rest.slice(0, rest.search(/^ {4}steps:/m));
+  const m = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(head);
+  return m ? m[1] : "";
+}
+
 /** The top-level `on:` block only. */
 function onBlock(yaml: string): string {
   const m = /^on:\n([\s\S]*?)^\S/m.exec(yaml);
@@ -61,6 +72,11 @@ describe.each([
   it("never prints a response body (no cat/head/tail of a response file)", () => {
     expect(wf).not.toMatch(/\b(cat|head|tail|less)\s+\/tmp\//);
     expect(wf).not.toMatch(/jq[^\n|]*\.\s*\/tmp\/[a-z_]+\.json\s*$/m);
+  });
+
+  it("installs dependencies without running lifecycle scripts", () => {
+    expect(wf).toContain("pnpm install --frozen-lockfile --ignore-scripts");
+    expect(wf).not.toMatch(/pnpm install --frozen-lockfile\s*\n/);
   });
 
   it("validates the key is PUBLIC with the tested CLI before using it", () => {
@@ -128,6 +144,51 @@ describe("provision-dashboard-auth-env.yml", () => {
     expect(provision).toContain('-o /dev/null -w "%{http_code}" -X POST');
   });
 
+  it("refuses to run if any existing DASHBOARD_AUTH row is not `off` (finding 1)", () => {
+    const guard =
+      'jq \'[.[] | select(.key=="DASHBOARD_AUTH" and .value!="off")] | length\' /tmp/envs.json';
+    expect(provision).toContain(guard);
+    const g = provision.indexOf(guard);
+    const tail = provision.slice(g, g + 400);
+    expect(tail).toMatch(/if \[ "\$N" != "0" \]; then\n[^\n]*nothing was changed[^\n]*\n\s+exit 1/);
+    // Guard runs in the pre-check step, before the set step writes anything.
+    expect(g).toBeLessThan(provision.indexOf("set_env() {"));
+    expect(g).toBeLessThan(provision.indexOf("-X POST"));
+  });
+
+  it("keeps the Coolify token out of job-level env and out of argv", () => {
+    const jobEnv = jobEnvBlock(provision, "provision");
+    expect(jobEnv).toContain("SB_URL:");
+    expect(jobEnv).not.toContain("TOKEN");
+    expect(jobEnv).not.toContain("COOLIFY_API_TOKEN");
+    const stepTokens =
+      provision.match(/^ {10}TOKEN: \$\{\{ secrets\.COOLIFY_API_TOKEN \}\}$/gm) ?? [];
+    expect(stepTokens).toHaveLength(3);
+    expect(provision.match(/secrets\.COOLIFY_API_TOKEN/g)).toHaveLength(3);
+    expect(provision).not.toContain('Bearer $TOKEN"');
+    expect(provision).toContain(`printf 'Authorization: Bearer %s\\n' "$TOKEN" > "$AUTH_H"`);
+    expect(provision).not.toMatch(/-H "Authorization/);
+  });
+
+  it("set_env requires HTTP 200 and a JSON array before deleting/POSTing", () => {
+    const body = provision.slice(
+      provision.indexOf("set_env() {"),
+      provision.indexOf("provision() {")
+    );
+    const get = body.indexOf("-o /tmp/set_envs.json");
+    const need200 = body.indexOf('[ "$http" = "200" ] || {');
+    const needArray = body.indexOf("jq -e 'type==\"array\"' /tmp/set_envs.json");
+    expect(get).toBeGreaterThan(0);
+    expect(need200).toBeGreaterThan(get);
+    expect(needArray).toBeGreaterThan(need200);
+    expect(body.indexOf("-X DELETE")).toBeGreaterThan(needArray);
+    // No GET inside a for-loop command substitution (a failure there is swallowed).
+    expect(body).not.toMatch(/for \w+ in \$\(curl/);
+    // POST body piped on stdin, not in argv.
+    expect(body).toContain("--data-binary @-");
+    expect(body).not.toMatch(/-d "\{/);
+  });
+
   it("is a choice input with staging as the default", () => {
     expect(provision).toMatch(/options: \[staging, prod, both\]\n\s+default: staging/);
   });
@@ -146,6 +207,28 @@ describe("check-supabase-auth-settings.yml", () => {
     expect(settings).not.toContain("coolify");
     expect(settings).not.toMatch(/-X (POST|PUT|PATCH|DELETE)/);
     expect(settings).not.toContain("SUPABASE_ACCESS_TOKEN");
+  });
+
+  it("sends the key via a header file, not argv", () => {
+    expect(settings).not.toContain('-H "apikey: $SB_KEY"');
+    expect(settings).toContain(`printf 'apikey: %s\\n' "$SB_KEY" > "$KEY_H"`);
+    expect(settings).toContain('-H @"$KEY_H"');
+  });
+
+  it("opens/updates an issue on failure, with issues: write on that job only", () => {
+    expect(settings).toMatch(/^permissions:\n {2}contents: read\n/m);
+    const alertAt = settings.indexOf("\n  alert:\n");
+    expect(alertAt).toBeGreaterThan(0);
+    const alert = settings.slice(alertAt);
+    expect(alert).toContain("needs: check");
+    expect(alert).toContain("if: failure()");
+    expect(alert).toMatch(/permissions:\n\s+issues: write/);
+    expect(alert).toContain("gh issue create");
+    expect(alert).toContain("gh issue comment");
+    expect(alert).not.toContain("secrets.");
+    const check = settings.slice(0, alertAt);
+    expect(check).not.toContain("issues: write");
+    expect(settings.match(/issues: write/g)).toHaveLength(1);
   });
 
   it("fails closed on a non-200 and evaluates with the tested CLI", () => {

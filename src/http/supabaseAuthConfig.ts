@@ -23,6 +23,8 @@
  *   { external: { anonymous_users, email, phone, apple, …, zoom },
  *     disable_signup, mailer_autoconfirm, phone_autoconfirm, sms_provider,
  *     saml_enabled, saml_private_key_next_configured, passkeys_enabled }
+ * `passkeys_enabled` is checked only when present (newer field); any other
+ * unrecognised top-level `*_enabled` flag that is true fails.
  * The hosted version can differ. Every check is fail-closed (a missing or
  * non-boolean field FAILS), so a shape mismatch shows up as a failure, never
  * as a false pass.
@@ -66,8 +68,8 @@ function decodeJwtPayload(segment: string): unknown {
 
 /**
  * Accept ONLY a public key: `sb_publishable_…`, or a legacy JWT whose payload
- * says `role: "anon"` (and, when the payload names a project ref, it must be
- * the same project as the URL). Everything else is rejected — in particular
+ * says `role: "anon"` AND carries a `ref` claim equal to the project ref of
+ * the URL (a legacy anon key without `ref` is rejected). Everything else is rejected — in particular
  * `sb_secret_…` and any `service_role` JWT.
  */
 export function classifySupabaseKey(
@@ -104,8 +106,14 @@ export function classifySupabaseKey(
           : "legacy JWT is not an anon key",
     };
   }
-  if (expectedProjectRef && typeof ref === "string" && ref !== expectedProjectRef) {
-    return { ok: false, reason: "legacy anon JWT belongs to a different Supabase project" };
+  if (typeof ref !== "string" || !expectedProjectRef || ref !== expectedProjectRef) {
+    return {
+      ok: false,
+      reason:
+        typeof ref !== "string"
+          ? "legacy anon JWT has no project ref claim"
+          : "legacy anon JWT does not belong to this Supabase project",
+    };
   }
   return { ok: true, kind: "legacy-anon" };
 }
@@ -118,12 +126,20 @@ const EXTERNAL_REQUIRED: Readonly<Record<string, boolean>> = {
   anonymous_users: false,
 };
 
-/** Top-level booleans that MUST be exactly these values. */
+/** Top-level booleans that MUST be present with exactly these values. */
 const TOP_LEVEL_REQUIRED: Readonly<Record<string, boolean>> = {
   disable_signup: true, // §3: sign-up off (C3)
   mailer_autoconfirm: false, // §3: "Confirm email" on
   saml_enabled: false, // §3: every non-email provider off
-  passkeys_enabled: false, // not in v1; a sign-in method we have not reviewed
+};
+
+/**
+ * Top-level booleans that MUST have this value WHEN PRESENT. `passkeys_enabled`
+ * is newer than some hosted Auth versions, so absence is not a failure; if it
+ * is present it must be false (passkeys are not in v1).
+ */
+const TOP_LEVEL_IF_PRESENT: Readonly<Record<string, boolean>> = {
+  passkeys_enabled: false,
 };
 
 /**
@@ -146,6 +162,28 @@ export function evaluateAuthSettings(body: unknown): SettingsCheck {
     }
   }
 
+  for (const [field, want] of Object.entries(TOP_LEVEL_IF_PRESENT)) {
+    if (!Object.hasOwn(settings, field)) continue;
+    const got = settings[field];
+    if (typeof got !== "boolean") {
+      failures.push(`${field}: not a boolean (expected ${want} when present)`);
+    } else if (got !== want) {
+      failures.push(`${field}: is ${got}, expected ${want}`);
+    }
+  }
+
+  // Any OTHER top-level `*_enabled` flag that is true is a sign-in feature we
+  // have not reviewed (e.g. one added upstream later): fail.
+  for (const [field, got] of Object.entries(settings)) {
+    if (!field.endsWith("_enabled")) continue;
+    if (Object.hasOwn(TOP_LEVEL_REQUIRED, field) || Object.hasOwn(TOP_LEVEL_IF_PRESENT, field)) {
+      continue;
+    }
+    if (got === true) {
+      failures.push(`${field}: unrecognised feature flag is ON, expected off`);
+    }
+  }
+
   const external = settings.external;
   if (!external || typeof external !== "object" || Array.isArray(external)) {
     failures.push("external: missing or not an object");
@@ -165,7 +203,7 @@ export function evaluateAuthSettings(body: unknown): SettingsCheck {
   // Every other provider (phone, google, github, …, and any provider added
   // upstream later) must be off.
   for (const [field, got] of Object.entries(ext)) {
-    if (field in EXTERNAL_REQUIRED) continue;
+    if (Object.hasOwn(EXTERNAL_REQUIRED, field)) continue;
     if (typeof got !== "boolean") {
       failures.push(`external.${field}: not a boolean (expected false)`);
     } else if (got) {

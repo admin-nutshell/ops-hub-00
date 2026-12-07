@@ -104,6 +104,25 @@ describe("classifySupabaseKey", () => {
     expect(classifySupabaseKey(raw, REF).ok).toBe(false);
   });
 
+  it("rejects a legacy anon JWT that has no ref claim", () => {
+    const r = classifySupabaseKey(fakeJwt({ role: "anon" }), REF);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/no project ref claim/);
+  });
+
+  it("rejects a legacy anon JWT when no expected project ref is given", () => {
+    expect(classifySupabaseKey(fakeJwt({ role: "anon", ref: REF })).ok).toBe(false);
+  });
+
+  it.each([
+    ["a trailing newline", `${PUBLISHABLE}\n`],
+    ["a leading space", ` ${PUBLISHABLE}`],
+    ["an upper-case prefix", PUBLISHABLE.replace("sb_publishable_", "SB_PUBLISHABLE_")],
+    ["an upper-case secret prefix", SECRET.replace("sb_secret_", "SB_SECRET_")],
+  ])("rejects a key with %s", (_label, raw) => {
+    expect(classifySupabaseKey(raw, REF).ok).toBe(false);
+  });
+
   it("never puts the key value into the rejection reason", () => {
     for (const raw of [SECRET, fakeJwt({ role: "service_role" }), "anything-else"]) {
       const r = classifySupabaseKey(raw);
@@ -159,6 +178,47 @@ describe("evaluateAuthSettings", () => {
     expect(r.ok).toBe(false);
     expect(r.failures.join("\n")).toMatch(pattern);
   });
+
+  it("passes when passkeys_enabled is absent (older hosted Auth)", () => {
+    const s = goodSettings();
+    delete s.passkeys_enabled;
+    expect(evaluateAuthSettings(s)).toEqual({ ok: true, failures: [] });
+  });
+
+  it("fails when passkeys_enabled is present but not a boolean", () => {
+    const s = goodSettings();
+    s.passkeys_enabled = "false";
+    expect(evaluateAuthSettings(s).failures.join("\n")).toMatch(/passkeys_enabled: not a boolean/);
+  });
+
+  it("fails when an unrecognised top-level *_enabled flag is true", () => {
+    const s = goodSettings();
+    s.web3_enabled = true;
+    const r = evaluateAuthSettings(s);
+    expect(r.ok).toBe(false);
+    expect(r.failures.join("\n")).toMatch(/web3_enabled: unrecognised feature flag is ON/);
+  });
+
+  it("ignores an unrecognised top-level *_enabled flag that is false", () => {
+    const s = goodSettings();
+    s.web3_enabled = false;
+    expect(evaluateAuthSettings(s).ok).toBe(true);
+  });
+
+  it.each(["constructor", "__proto__", "toString", "hasOwnProperty"])(
+    "fails when a provider named %s is on (no prototype-chain bypass)",
+    (name) => {
+      // Built via JSON.parse, as the real response is, so `__proto__` becomes
+      // an own key exactly as it would from the network.
+      const s = JSON.parse(
+        JSON.stringify(goodSettings()).replace('"email":true', `"email":true,"${name}":true`)
+      ) as Record<string, unknown>;
+      expect(Object.hasOwn(s.external as object, name)).toBe(true);
+      const r = evaluateAuthSettings(s);
+      expect(r.ok).toBe(false);
+      expect(r.failures.join("\n")).toContain(`external.${name}`);
+    }
+  );
 
   it.each([null, undefined, "x", 1, []])("fails closed on a non-object body (%s)", (body) => {
     expect(evaluateAuthSettings(body).ok).toBe(false);

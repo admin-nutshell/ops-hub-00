@@ -28,6 +28,11 @@ name: Provision dashboard auth env (ADR-0011 PR 3) -- no redeploy
 #     dispatch inputs. Each value is ::add-mask::'d before anything else.
 #   * The key is checked to be a PUBLIC key before any write: a sb_secret_ key
 #     or a service_role JWT is rejected (src/http/supabaseAuthConfig.ts).
+#   * The Coolify token is only in the env of the three Coolify steps, and is
+#     sent from a private header file; values are POSTed on stdin. Neither is
+#     ever in a process's argv.
+#   * Refuses to run (nothing changed) if an existing DASHBOARD_AUTH row is
+#     anything other than `off`: it never silently turns live auth off.
 #   * Prints only HTTP codes, counts and value lengths. Never a Coolify JSON
 #     body (GET /envs returns every env value on the app), never `set -x`.
 #
@@ -75,7 +80,6 @@ jobs:
     name: Validate, then set dashboard auth env (no redeploy)
     runs-on: ubuntu-latest
     env:
-      TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
       SB_URL: ${{ secrets.DASHBOARD_SUPABASE_URL }}
       SB_KEY: ${{ secrets.DASHBOARD_SUPABASE_PUBLISHABLE_KEY }}
       TARGET: ${{ inputs.target }}
@@ -86,7 +90,6 @@ jobs:
           set -euo pipefail
           [ -n "$SB_URL" ] && echo "::add-mask::$SB_URL"
           [ -n "$SB_KEY" ] && echo "::add-mask::$SB_KEY"
-          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set"; exit 1; }
           [ -n "$SB_URL" ] || { echo "::error::GitHub secret DASHBOARD_SUPABASE_URL not set (founder checklist item 1)"; exit 1; }
           [ -n "$SB_KEY" ] || { echo "::error::GitHub secret DASHBOARD_SUPABASE_PUBLISHABLE_KEY not set (founder checklist item 1)"; exit 1; }
           case "$TARGET" in
@@ -114,7 +117,7 @@ jobs:
       - name: Install + build (for the key/URL validator)
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --ignore-scripts
           pnpm build
 
       - name: Validate URL and key are PUBLIC before any write
@@ -123,9 +126,18 @@ jobs:
           CHECK_SUPABASE_KEY: ${{ secrets.DASHBOARD_SUPABASE_PUBLISHABLE_KEY }}
         run: node dist/http/supabaseAuthConfigCli.js check-key
 
-      - name: Pre-check every target app (identity + prod drift) before any write
+      - name: Pre-check every target app (identity, DASHBOARD_AUTH, prod drift) before any write
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
           set -euo pipefail
+          # The Coolify token goes into a private header file (printf is a shell
+          # builtin), so it never appears in any process's argv.
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set. Nothing was changed."; exit 1; }
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H"' EXIT
           targets() {
             case "$TARGET" in
               staging) echo "staging" ;;
@@ -136,7 +148,7 @@ jobs:
           for T in $(targets); do
             if [ "$T" = "staging" ]; then UUID="$STAGING_DASHBOARD_UUID"; HOST="$STAGING_HOST"; else UUID="$PROD_DASHBOARD_UUID"; HOST="$PROD_HOST"; fi
             HTTP=$(curl -s --max-time 30 -o /tmp/app.json -w "%{http_code}" \
-              -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+              -H @"$AUTH_H" -H "Accept: application/json" \
               "$COOLIFY_BASE/applications/$UUID")
             echo "[$T] GET /applications/$UUID -> HTTP $HTTP"
             [ "$HTTP" = "200" ] || { echo "::error::[$T] cannot read app $UUID (HTTP $HTTP). Nothing was changed."; exit 1; }
@@ -148,13 +160,21 @@ jobs:
             rm -f /tmp/app.json
 
             HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" \
-              -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+              -H @"$AUTH_H" -H "Accept: application/json" \
               "$COOLIFY_BASE/applications/$UUID/envs")
             [ "$HTTP" = "200" ] || { echo "::error::[$T] cannot read envs (HTTP $HTTP). Nothing was changed."; exit 1; }
             for K in SUPABASE_URL SUPABASE_PUBLISHABLE_KEY DASHBOARD_AUTH DASHBOARD_PUBLIC_URL; do
               N=$(jq --arg k "$K" '[.[] | select(.key==$k)] | length' /tmp/envs.json)
               echo "[$T] existing $K rows (any scope): $N"
             done
+            # Never silently flip a live auth mode: an existing DASHBOARD_AUTH row
+            # with any value other than `off` (e.g. `enforce`) means someone has
+            # moved past this step; overwriting it with `off` would disable auth.
+            N=$(jq '[.[] | select(.key=="DASHBOARD_AUTH" and .value!="off")] | length' /tmp/envs.json)
+            if [ "$N" != "0" ]; then
+              echo "::error::[$T] $N existing DASHBOARD_AUTH row(s) have a value other than 'off'. Refusing to overwrite a live auth mode; nothing was changed."
+              exit 1
+            fi
             if [ "$T" = "prod" ]; then
               N=$(jq '[.[] | select(.key=="DASHBOARD_PUBLIC_URL")] | length' /tmp/envs.json)
               if [ "$N" != "0" ]; then
@@ -166,22 +186,41 @@ jobs:
           done
 
       - name: Set env vars (delete-then-set; no redeploy)
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
           set -euo pipefail
+          # The Coolify token goes into a private header file (printf is a shell
+          # builtin), so it never appears in any process's argv.
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set. Nothing was changed."; exit 1; }
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H"' EXIT
           set_env() {
             # $1 uuid, $2 key, $3 value. Prints HTTP codes only.
-            local uuid="$1" key="$2" value="$3" eu del rc
-            for eu in $(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
-                "$COOLIFY_BASE/applications/$uuid/envs" | jq -r --arg k "$key" '.[] | select(.key==$k) | .uuid'); do
+            local uuid="$1" key="$2" value="$3" eu del rc http
+            # Read existing rows into a file and REQUIRE a 200 + JSON array. (A
+            # failed GET inside a for-substitution would be swallowed silently,
+            # and the POST below would then append a duplicate row.)
+            http=$(curl -s --max-time 30 -o /tmp/set_envs.json -w "%{http_code}" \
+              -H @"$AUTH_H" -H "Accept: application/json" \
+              "$COOLIFY_BASE/applications/$uuid/envs")
+            [ "$http" = "200" ] || { echo "::error::cannot read envs before setting $key (HTTP $http)"; return 1; }
+            jq -e 'type=="array"' /tmp/set_envs.json >/dev/null || { echo "::error::envs response is not a JSON array"; return 1; }
+            for eu in $(jq -r --arg k "$key" '.[] | select(.key==$k) | .uuid' /tmp/set_envs.json); do
               del=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X DELETE \
-                -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$uuid/envs/$eu")
+                -H @"$AUTH_H" "$COOLIFY_BASE/applications/$uuid/envs/$eu")
               echo "  DELETE $key row -> HTTP $del"
               case "$del" in 200|204) ;; *) echo "::error::failed to delete an existing $key row (HTTP $del)"; return 1 ;; esac
             done
-            rc=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
-              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
-              "$COOLIFY_BASE/applications/$uuid/envs" \
-              -d "$(jq -n --arg k "$key" --arg v "$value" '{key:$k,value:$v}')")
+            rm -f /tmp/set_envs.json
+            # Body built from environment variables and piped on stdin, so the
+            # value is never in any process's argv.
+            rc=$(ENV_KEY="$key" ENV_VALUE="$value" jq -n '{key: env.ENV_KEY, value: env.ENV_VALUE}' \
+              | curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
+                  -H @"$AUTH_H" -H "Content-Type: application/json" -H "Accept: application/json" \
+                  --data-binary @- "$COOLIFY_BASE/applications/$uuid/envs")
             echo "  POST $key (length ${#value}) -> HTTP $rc"
             case "$rc" in 200|201) ;; *) echo "::error::failed to set $key (HTTP $rc)"; return 1 ;; esac
           }
@@ -203,14 +242,23 @@ jobs:
           esac
 
       - name: Verify (one Production-scope row per key, lengths match; no values printed)
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
           set -euo pipefail
+          # The Coolify token goes into a private header file (printf is a shell
+          # builtin), so it never appears in any process's argv.
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set. Nothing was changed."; exit 1; }
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H"' EXIT
           FAIL=0
           verify() {
             # $1 label, $2 uuid
             local label="$1" uuid="$2" http k want_len n len prev
             http=$(curl -s --max-time 30 -o /tmp/final.json -w "%{http_code}" \
-              -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+              -H @"$AUTH_H" -H "Accept: application/json" \
               "$COOLIFY_BASE/applications/$uuid/envs")
             [ "$http" = "200" ] || { echo "::error::[$label] cannot read envs (HTTP $http)"; FAIL=1; return; }
             for k in SUPABASE_URL SUPABASE_PUBLISHABLE_KEY DASHBOARD_AUTH DASHBOARD_PUBLIC_URL; do
