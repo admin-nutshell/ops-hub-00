@@ -407,3 +407,33 @@ The founder ran these in the Supabase SQL Editor. Only counts and table names we
 - **(g):** no rows. There are no SECURITY DEFINER functions in `public`.
 - **(j):** 1 user: `support@inatechshell.ca`. The founder created it on 2026-12-04 and confirmed this. It has never signed in and has no membership.
 - **Not run on purpose:** (a), (b), (e) and (f). PR 2 runs them before and after applying.
+
+### Results after PR 2 was applied (2026-12-07)
+
+PR 2 (#604) was merged. The founder applied both migration files in the Supabase SQL Editor on 2026-12-07; the in-transaction self-check passed (no error). The founder then ran these checks from `supabase/ops/0011_dashboard_accounts_verify.sql`, one at a time. Only counts and role lists were recorded.
+
+**Pre-checks (before applying)**
+- **(pre-1)** Owners of `public` tables, views and sequences: only `postgres` and `freescout_user`.
+- **(pre-2)** `to_regclass` for `profiles` and `dashboard_members`: both NULL (no name collision).
+- **(pre-3)** 12 policies named `authenticated`, each with roles `{authenticated,ops_hub_app}`.
+
+**After applying**
+- **(a):** no rows. anon and authenticated hold no table or view privilege in `public` outside FreeScout.
+- **(c2):** 66 / 0 / 0.
+- **(d):** 24 rows, all false (`rls_on` false on all). FreeScout is not regressed.
+- **(e):** no rows. No policy in `public` names anon, authenticated or public.
+- **(f):** no rows.
+- **(pr2-3):** only `ops_hub_app` SELECT on `profiles` and on `dashboard_members` at table level.
+- **(pr2-5):** all 12 former `authenticated` policies now show roles `{ops_hub_app}`.
+- **Dashboard:** in a private window it still shows the opsadmin basic-auth prompt, and the page loaded after signing in.
+
+**Not run yet (not a pass):** (b), (g), (j), (f2), (pre-4), and (pr2-1), (pr2-2), (pr2-4), (pr2-6). The Appendix is the gate before the first invite, so (b), (g), (j) and (f2) must be run and pass before §6 step 5.
+
+### PR 3 notes (2026-12-07)
+
+- **Settings response shape (§4).** The field names that the scheduled check reads were confirmed from the `supabase/auth` source (`internal/api/settings.go`, master branch): `disable_signup`, `mailer_autoconfirm`, `saml_enabled`, `passkeys_enabled`, and `external.{email, anonymous_users, phone, <each OAuth provider>}`. The hosted version could differ, so the first run after merge is the live confirmation. The check fails closed, so a different shape shows up as a failure, not as a false pass.
+- **Settings check rules (Security Lead review of PR 3).** `passkeys_enabled` is newer than some hosted Auth versions, so it is checked only when present: if present it must be `false`, and if absent the check does not fail. Any other top-level `*_enabled` flag that is not exactly `false` fails the check, so a sign-in feature added upstream later cannot be switched on unnoticed. A failed run opens or updates one GitHub issue, found by the repo label `adr-0011-auth-check` (outsiders cannot apply it). GitHub turns off scheduled workflows after 60 days with no repo activity; the monthly checklist re-enables the check if that happens.
+- **Legacy anon key.** A legacy anon JWT is accepted only if its `ref` claim is present and equals the project ref in `SUPABASE_URL`.
+- **Live auth mode is never overwritten.** The provisioning workflow refuses to run (nothing changed) if any existing `DASHBOARD_AUTH` row has a value other than `off`. A GitHub `environment:` with a required reviewer will be added to the workflow before the prod UUID is pinned.
+- **Prod dashboard app UUID.** It is not recorded in the repo; the T-70 app was deleted. The provisioning workflow has a placeholder for it and refuses prod until a reviewed follow-up PR pins the UUID. Before writing, the workflow also checks that each app's domain matches.
+- **`DASHBOARD_ALLOWED_ORIGINS`** is not set by PR 3, because the write guards already read it today. It must be set before staging moves to `enforce` (§6 step 6).

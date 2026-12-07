@@ -1,0 +1,132 @@
+name: Check Supabase Auth settings (ADR-0011, scheduled, read-only)
+
+# ADR-0011 §4 "Config drift (F10; Fable ruling (a))", PR 3: a scheduled
+# pass/fail check using ONLY the public `GET <SUPABASE_URL>/auth/v1/settings`
+# endpoint with the publishable key. No Management API token (account-wide;
+# must never sit in public CI).
+#
+# Fails (red run => GitHub emails the alert) unless ALL of:
+#   * disable_signup = true                   (§3: sign-up off, C3)
+#   * external.email = true, every other provider in `external` = false
+#     (§3: every non-email provider off; providers added upstream later are
+#     caught too), saml_enabled = false
+#   * passkeys_enabled = false WHEN PRESENT (newer field; absence is not a
+#     failure), and every other top-level `*_enabled` flag is exactly false
+#   * external.anonymous_users = false        (§3: anonymous sign-ins off)
+#   * mailer_autoconfirm = false              (§3: "Confirm email" on -- one
+#     more §3 control this endpoint exposes; beyond the three §4 names)
+# Logic + tests: src/http/supabaseAuthConfig.ts. Fail-closed: a missing or
+# non-boolean field FAILS. Field names were confirmed from the supabase/auth
+# source (internal/api/settings.go, master, 2026-12-07); the first dispatch
+# after merge is the live confirmation of the hosted shape.
+#
+# Read-only: one GET to Supabase. Prints only pass/fail and field names,
+# never the key or URL.
+#
+# Failure path: on a red run the `alert` job opens (or comments on) one
+# GitHub issue titled "ADR-0011: Supabase Auth settings check failing", so
+# the failure is visible in the repo, not only in an email. That job alone
+# has `issues: write`; the check job stays read-only.
+# NOTE: GitHub auto-disables scheduled workflows after 60 days with no repo
+# activity; the monthly checklist re-enables it if needed.
+
+on:
+  schedule:
+    - cron: "17 7 * * *" # daily 07:17 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-supabase-auth-settings
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Supabase Auth settings match ADR-0011 §3
+    runs-on: ubuntu-latest
+    env:
+      SB_URL: ${{ secrets.DASHBOARD_SUPABASE_URL }}
+      SB_KEY: ${{ secrets.DASHBOARD_SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - name: Mask values and guard required secrets
+        run: |
+          set -euo pipefail
+          [ -n "$SB_URL" ] && echo "::add-mask::$SB_URL"
+          [ -n "$SB_KEY" ] && echo "::add-mask::$SB_KEY"
+          [ -n "$SB_URL" ] || { echo "::error::GitHub secret DASHBOARD_SUPABASE_URL not set"; exit 1; }
+          [ -n "$SB_KEY" ] || { echo "::error::GitHub secret DASHBOARD_SUPABASE_PUBLISHABLE_KEY not set"; exit 1; }
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Install + build
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build
+
+      - name: Validate URL and key are PUBLIC
+        env:
+          CHECK_SUPABASE_URL: ${{ secrets.DASHBOARD_SUPABASE_URL }}
+          CHECK_SUPABASE_KEY: ${{ secrets.DASHBOARD_SUPABASE_PUBLISHABLE_KEY }}
+        run: node dist/http/supabaseAuthConfigCli.js check-key
+
+      - name: Fetch public /auth/v1/settings (expect HTTP 200)
+        run: |
+          set -euo pipefail
+          # The key goes into a private header file (printf is a shell builtin),
+          # so it never appears in any process's argv.
+          umask 077
+          KEY_H="$RUNNER_TEMP/supabase-apikey.h"
+          printf 'apikey: %s\n' "$SB_KEY" > "$KEY_H"
+          trap 'rm -f "$KEY_H"' EXIT
+          HTTP=$(curl -s --max-time 30 -o /tmp/settings.json -w "%{http_code}" \
+            -H @"$KEY_H" -H "Accept: application/json" \
+            "$SB_URL/auth/v1/settings")
+          echo "GET /auth/v1/settings -> HTTP $HTTP"
+          [ "$HTTP" = "200" ] || { echo "::error::settings endpoint returned HTTP $HTTP (fail closed)"; exit 1; }
+
+      - name: Evaluate settings (fail closed)
+        run: node dist/http/supabaseAuthConfigCli.js check-settings /tmp/settings.json
+
+  alert:
+    name: Open or update an issue when the check fails
+    needs: check
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or comment on the tracking issue (no secret values)
+        run: |
+          set -euo pipefail
+          TITLE="ADR-0011: Supabase Auth settings check failing"
+          LABEL="adr-0011-auth-check"
+          # Keyed on a label outsiders cannot apply, so nobody else's issue
+          # with the same title can be picked up.
+          gh label create "$LABEL" --color B60205 --force
+          N=$(gh issue list --state open --label "$LABEL" --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          BODY="The scheduled Supabase Auth settings check failed (drift, or the check itself broke: missing secret, failed install): $RUN_URL -- open the run to see which step failed (field names only; no values are printed)."
+          if [ -n "$N" ]; then
+            gh issue comment "$N" --body "$BODY"
+            echo "commented on issue #$N"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL" --body "$BODY"
+            echo "opened a new issue"
+          fi
