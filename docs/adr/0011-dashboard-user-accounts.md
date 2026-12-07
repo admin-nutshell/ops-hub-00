@@ -1,7 +1,7 @@
 # ADR-0011 — Dashboard User Accounts (Supabase Auth) + Profile Page
 
 - **Status:** Proposed.
-  - Security Lead (Fable) review: Approve with conditions twice. The first review was at 999129d; C1–C6 and F7–F11 are applied below. The delta review was at c1c755b; N1–N11 are applied below, and items N4 and N1–N3 must be done before PR 2 starts.
+  - Security Lead (Fable) review: Approve with conditions twice. The first review was at 999129d; C1–C6 and F7–F11 are applied below. The delta review was at c1c755b; N1–N11 are applied below, and items N4 and N1–N3 must be done before PR 2 starts. A second delta review was at 4a82661; its Appendix and wording fixes are applied.
   - Founder sign-off for this new capability class was given directly on 2026-12-06 (Option A, plus the decisions in §9).
 - **Date:** 2026-12-06
 - **Author:** Tech Lead
@@ -81,7 +81,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
   `service_role` is unaffected. Nothing in the repo uses `anon`/`authenticated` (verified: no `@supabase/*` client in `web/`, no Auth users).
 - **Limits of that cleanup (N3).** Three things the PR 2 revoke cannot do on its own:
-  - **FreeScout tables are skipped.** The revoke runs as `postgres`, and `postgres` cannot GRANT or REVOKE on tables owned by `freescout_user`. These are `conversations`/`threads` in `public` (t21 migration L35–37). If the Appendix (d) shows a grant there, it must be removed *as `freescout_user`*, via the FQ-34 path.
+  - **FreeScout tables are skipped.** The revoke runs as `postgres`, and `postgres` cannot GRANT or REVOKE on tables owned by `freescout_user`. This means all tables owned by `freescout_user` in `public`, including `conversations`, `threads` and `customers` (t21 migration L35–37). If the Appendix (d) shows a grant there, it must be removed *as `freescout_user`*, via the FQ-34 path.
   - **Functions keep EXECUTE through `PUBLIC`.** So revoking EXECUTE from `anon`/`authenticated` is a no-op. That is acceptable only while no `SECURITY DEFINER` function exists in `public`. `main` has four helper functions, none of them SECURITY DEFINER. Appendix (g) checks this.
   - **Default privileges need proof.** Appendix (f) proves no default grant to anon/authenticated remains.
 - **New-table grants.** First `revoke all … from anon, authenticated, ops_hub_app` (this cancels the default-privilege auto-grant). Then:
@@ -97,10 +97,10 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
 ### 3. Security controls
 
-**The direct path to Supabase is the real perimeter (C2).** The publishable key and project ref are public by design. Anyone can call Supabase Auth (`/auth/v1/*`) and the Data API directly. Neither basic auth nor the app throttle sits on that path. Basic auth is a second lock on *the dashboard*, not a second factor on *the Supabase account*. The controls that actually cover that path are Supabase-side settings. The founder sets them, and §5 and the Appendix verify them:
+**The direct path to Supabase is the real perimeter (C2).** The publishable key and project ref are public by design. Anyone can call Supabase Auth (`/auth/v1/*`) and the Data API directly. Neither basic auth nor the app throttle sits on that path. Basic auth is a second lock on *the dashboard*, not a second factor on *the Supabase account*. The controls that actually cover that path are Supabase-side settings. The founder sets them, and §4 (monthly checklist and scheduled settings check) and the Appendix verify them:
 
 - Sign-up **off**, **today** (not at merge), before any account exists (C3).
-- **Now:** 2-step login on the founder's **Supabase account**, because whoever holds that account controls every Auth setting (N6). It is also on the monthly checklist.
+- **Now:** 2-step login on the founder's **Supabase account**, because whoever holds that account controls every Auth setting (N6; its second part is the SMTP-password note in §5). It is also on the monthly checklist.
 - **Now:** 2-step login on **whichever provider hosts the founder's personal mailbox** (N7). If that provider is Hostinger, confirm that 2-step also covers IMAP/mail-app access; if it doesn't, require a strong, unique mailbox password.
 - Anonymous sign-ins off.
 - Every non-email provider off.
@@ -151,7 +151,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
 **Sender: `support@inatechshell.ca`** (founder decision, overriding the `no-reply@` recommendation). The trade-offs, accepted:
 - That mailbox's password lives in Supabase → Authentication → SMTP. The founder types it there only; it never goes in chat, the repo or CI.
-- **On Hostinger a mailbox password is normally the same for sending and reading (N6).** So the stored SMTP secret may be the key to the support inbox (customer mail), not just "can send". Anyone with Supabase dashboard access, or a leak of that setting, would get it. The founder confirms with Hostinger whether a send-only or app-specific credential exists. The founder may still accept this risk; the decision stands either way.
+- **On Hostinger a mailbox password is normally the same for sending and reading.** So the stored SMTP secret may be the key to the support inbox (customer mail), not just "can send". Anyone with Supabase dashboard access, or a leak of that setting, would get it. The founder confirms with Hostinger whether a send-only or app-specific credential exists. The founder may still accept this risk; the decision stands either way.
 - Replies to reset emails land in the support inbox, so FreeScout will ingest them.
 
 Hostinger settings: host `smtp.hostinger.com`, port 465 (SSL), user = the full mailbox address. The founder confirms SPF, DKIM and DMARC are in place.
@@ -179,7 +179,7 @@ URL config:
   2. **Today:** run the Appendix as a **baseline**. It is read-only, and it answers a question that exists independently of this ADR: is any FreeScout customer-message table reachable with the public key? **If any (d) column shows true, treat it as a PIPEDA incident and stop.**
   3. PR 2 applied; Appendix re-run (expected results below).
   4. PR 3, then PR 4, then deploy staging with `off`.
-  5. Founder invite (Site URL = staging).
+  5. Founder invite (Site URL = staging). The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
   6. Staging set to `enforce`.
   7. PR 5 and PR 6 merged and deployed to staging.
   8. QA e2e and founder checks, including the reset email and profile.
@@ -193,7 +193,7 @@ URL config:
   - The founder then inserts a membership row for the **staging project only**, using the bootstrap template with role `owner` (the only role in v1). They are **never members of the prod project**.
   - The founder stores each password in a GitHub secret by `gh secret set`, and only there.
   - The account is disabled (`disabled_at`) when unused.
-- **CI verification workflows (F9 applied here):**
+- **CI verification workflows (F9 applied here; this is N11):**
   - `verify-dashboard-settings-staging.yml` signs in with the staging QA account.
   - `verify-dashboard-settings-prod.yml` **never holds a prod user password**. Under `enforce` it asserts: no credentials gives 401; basic auth alone gives a redirect to `/login` (this detects `off` left on prod); `/api/*` gives 401.
 - **Review gates recorded for later PRs:**
@@ -290,17 +290,18 @@ URL config:
 
 ## Appendix: founder-run read-only check (baseline TODAY; gate before the first invite; monthly checklist)
 
-Run in the Supabase SQL Editor. All queries are SELECT-only; (j) reads `auth.users` as a count only. FreeScout's `conversations`/`threads` live in **`public`**, owned by `freescout_user`, so they are judged only by (d). Expected results after PR 2:
+Run in the Supabase SQL Editor. **Run each query on its own (select only that query, then Run) and record each result. Running the whole block shows only the last result.** All queries are SELECT-only; (j) reads `auth.users` as a count only. All tables owned by `freescout_user` in `public` (including `conversations`, `threads`, `customers`) are judged only by (d). There is no (i).
 
-| Query | Expected after PR 2 |
-|---|---|
-| (a), (b), (c) | **No rows** (FreeScout tables excluded; they are judged in (d)) |
-| (d) | **More than zero rows** (proves FreeScout tables were found), and **every privilege column false**. Any `true`: PIPEDA incident, stop, and fix it as `freescout_user` (FQ-34 path). This must also hold at the baseline TODAY. |
-| (e) | **Zero rows in `public`** |
-| (f) | **No rows** |
-| (g) | **No rows** |
-| (h) | Listed for information only: Supabase platform grants exist in `storage` |
-| (j) | Zero before the first invite |
+| Query | Expected TODAY (baseline) | Expected after PR 2 |
+|---|---|---|
+| (a), (b) | Rows expected: Supabase default grants. Known; fixed by PR 2. Save the output. | **No rows** (FreeScout tables excluded; judged in (d)) |
+| (c) | **No rows.** Any row means a table without RLS that is reachable with the public key today: **STOP**. | **No rows** |
+| (d) | **More than zero rows, all false.** Any `true` means a PIPEDA incident: **STOP**, and fix it as `freescout_user` (FQ-34 path). | Same: more than zero rows (proves the FreeScout tables were found), all false |
+| (e) | Rows expected: the 12 policies naming `authenticated`. Known; fixed by PR 2. Save the output. | **Zero rows in `public`** |
+| (f) | Rows expected: default grants. Known; fixed by PR 2. Save the output. | **No rows where `for_role` is anything other than `supabase_admin`.** `supabase_admin` rows are platform-owned and we cannot change them, so record them. Any real object they produce is caught by (a)/(b). |
+| (g) | **No rows** | **No rows** |
+| (h) | Information only: Supabase platform grants exist in `storage` | Information only |
+| (j) | **Zero** | Exactly the number of accounts the founder created (founder plus QA). Any other number: **STOP**. |
 
 ```sql
 -- (a) effective table/view privileges for anon/authenticated in public (catches grants by ANY role), excluding FreeScout
@@ -309,7 +310,8 @@ from pg_class c join pg_namespace n on n.oid = c.relnamespace
 cross join (values ('anon'::name), ('authenticated'::name)) as r(role)
 where n.nspname = 'public' and c.relkind in ('r','p','v','m','f')
   and pg_get_userbyid(c.relowner) <> 'freescout_user'
-  and has_table_privilege(r.role, c.oid, 'select,insert,update,delete,truncate,references,trigger')
+  and (has_table_privilege(r.role, c.oid, 'select,insert,update,delete,truncate,references,trigger')
+       or has_any_column_privilege(r.role, c.oid, 'select,insert,update,references'))
 order by 1,2,5;
 
 -- (b) effective sequence privileges for anon/authenticated in public, excluding FreeScout
@@ -328,12 +330,14 @@ where c.relkind in ('r','p') and n.nspname = 'public' and not c.relrowsecurity
   and pg_get_userbyid(c.relowner) <> 'freescout_user'
 order by 1;
 
--- (d) FreeScout-owned tables: full privilege list per role (must return >0 rows, all false)
+-- (d) all objects owned by freescout_user (incl. conversations, threads, customers): full privilege list per role (>0 rows, all false)
 select n.nspname as schema, c.relname as table_name, c.relrowsecurity as rls_on,
-       has_table_privilege('anon', c.oid, 'select,insert,update,delete,truncate,references,trigger') as anon_any,
-       has_table_privilege('authenticated', c.oid, 'select,insert,update,delete,truncate,references,trigger') as authenticated_any
+       (has_table_privilege('anon', c.oid, 'select,insert,update,delete,truncate,references,trigger')
+        or has_any_column_privilege('anon', c.oid, 'select,insert,update,references')) as anon_any,
+       (has_table_privilege('authenticated', c.oid, 'select,insert,update,delete,truncate,references,trigger')
+        or has_any_column_privilege('authenticated', c.oid, 'select,insert,update,references')) as authenticated_any
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r','p') and pg_get_userbyid(c.relowner) = 'freescout_user'
+where c.relkind in ('r','p','v','m') and pg_get_userbyid(c.relowner) = 'freescout_user'
 order by 1,2;
 
 -- (e) policies that still name anon/authenticated/public, in public
@@ -347,7 +351,8 @@ select pg_get_userbyid(d.defaclrole) as for_role, coalesce(n.nspname, '<all sche
        d.defaclobjtype, d.defaclacl::text
 from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
 where (n.nspname = 'public' or d.defaclnamespace = 0)
-  and (d.defaclacl::text like '%anon=%' or d.defaclacl::text like '%authenticated=%');
+  and d.defaclacl::text ~ '[{,](anon|authenticated)='
+order by 1,2,3;
 
 -- (g) SECURITY DEFINER functions in public (EXECUTE flows through PUBLIC, so these must not exist)
 select p.proname, pg_get_userbyid(p.proowner) as owner
@@ -363,6 +368,6 @@ where n.nspname = 'storage' and c.relkind in ('r','p','v')
   and has_table_privilege(r.role, c.oid, 'select,insert,update,delete')
 order by 1,2;
 
--- (j) existing Auth users (expect zero before the first invite)
+-- (j) existing Auth users (zero before the first invite; afterwards exactly founder + QA accounts)
 select count(*) as auth_users from auth.users;
 ```

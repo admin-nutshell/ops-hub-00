@@ -9924,11 +9924,11 @@ staging, by someone with Coolify + Supabase SQL Editor access.
     second user or opsadmin retirement comes first). If missed: a FOUNDER_QUEUE entry is
     filed and no second user is added. 2-step login now on the founder's Supabase account
     and on the provider hosting the personal mailbox.
+  - Reset emails are sent from support@. The account email is a personal mailbox.
+  - Sessions last up to 7 days, with a server-side revoke at expiry.
   Delta review (Fable, c1c755b): N1-N11 applied. The appendix SQL is corrected (FreeScout
   tables live in public, owned by freescout_user; effective-privilege checks). It is run as
   a baseline TODAY; any FreeScout exposure is a PIPEDA stop.
-  - Reset emails are sent from support@. The account email is a personal mailbox.
-  - Sessions last up to 7 days, with a server-side revoke at expiry.
   The Traefik basic-auth gate (opsadmin) STAYS as an outer lock.
   Supersedes the T-57 note (basic auth as the ONLY gate) and FQ-66 Option B (the audit actor
   is now the user).
