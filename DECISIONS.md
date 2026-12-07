@@ -9899,23 +9899,34 @@ staging, by someone with Coolify + Supabase SQL Editor access.
 -> PRs: #536, #537, #538 (S1) / #540, #541 (deploy-pipeline fix) / #543, #544 (S2) -- all merged, all independently reviewed, none self-merged
 -> gap analysis source: `C:\Projects\ops-hub\gap-analysis-00.md`
 
-### 2026-12-07 — ADR-0011 proposed: dashboard user accounts via Supabase Auth + Profile page (Tech Lead)
+### 2026-12-06 — ADR-0011 proposed: dashboard user accounts via Supabase Auth + Profile page (Tech Lead)
 
 ```
-2026-12-07 [Tech Lead] ADR-0011 (Proposed). The founder chose Option A directly in chat
+2026-12-06 [Tech Lead] ADR-0011 (Proposed). The founder chose Option A directly in chat
   (Supabase Auth hosted accounts + a Profile page; audience: founder only for now, with room
   for people/roles later). This is the first instance of a new capability class.
-  The founder's words are the founder-only sign-off; a Security Lead review is still
-  required before any code PR merges.
-  Design: auth is server-side only (@supabase/ssr, HttpOnly host-only cookies, no
-  NEXT_PUBLIC_* keys). ops_hub_app is unchanged; the user maps to a transaction-local
-  GUC app.current_user. A per-environment dashboard_members row is required (staging and
-  prod share one Supabase project). profiles is own-row only, with UPDATE limited to
-  display_name. Sign-up is turned off. MFA is deferred, but it is a hard precondition for
-  ever retiring basic auth.
-  The Traefik basic-auth gate (opsadmin) STAYS as an outer lock. Retirement criteria are in
-  the ADR.
-  Supersedes the T-57 note (2026-07-04) as far as basic auth being the ONLY gate.
-  Supersedes FQ-66 Option B: audit_log.actor becomes the user, not "dashboard".
+  The founder's words are the founder-only sign-off.
+  Security Lead (Fable) review: approve with conditions at 999129d. C1-C6 and F7-F11 are
+  applied in the ADR.
+  Design:
+  - Auth is server-side only (@supabase/ssr, __Host- HttpOnly cookies, no NEXT_PUBLIC_* keys).
+  - ops_hub_app is unchanged. The user maps to a transaction-local GUC,
+    app.current_dashboard_user.
+  - A per-environment dashboard_members row is required (disabled_at checked in RLS).
+  - profiles is own-row only, with UPDATE limited to display_name.
+  - C1: PR 2 drops `authenticated` from all 12 policies and revokes anon/authenticated on
+    public. This closes a live exposure: eval_gate_runs_select allowed project_id IS NULL
+    rows to any Supabase user.
+  - C2/C3: the direct Supabase path is the real perimeter. Sign-up off NOW; a read-only SQL
+    check gates the first invite.
+  Founder answers:
+  - MFA comes right after v1. It is mandatory before a second user or before opsadmin is
+    retired (whichever first), within 30 days of prod go-live. The login mailbox gets
+    Hostinger 2-step login now.
+  - Reset emails are sent from support@. The account email is a personal mailbox.
+  - Sessions last up to 7 days, with a server-side revoke at expiry.
+  The Traefik basic-auth gate (opsadmin) STAYS as an outer lock.
+  Supersedes the T-57 note (basic auth as the ONLY gate) and FQ-66 Option B (the audit actor
+  is now the user).
 -> docs/adr/0011-dashboard-user-accounts.md
 ```
