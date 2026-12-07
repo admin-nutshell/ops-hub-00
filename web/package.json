@@ -4,7 +4,7 @@
   "private": true,
   "description": "Ops Hub — founder-facing ops dashboard (T-59, Sprint 6). Read-only this sprint; auth is a Traefik/Coolify HTTP Basic Auth perimeter gate (T-57), not app code.",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "dev": "next dev",

@@ -5,6 +5,7 @@ import {
   SHARED_BUCKET,
   clientIpKey,
   emailKey,
+  ipv6Prefix64,
   parseTrustXff,
 } from "../authThrottle";
 
@@ -25,7 +26,17 @@ describe("clientIpKey (Fable ruling (b))", () => {
   it("takes the RIGHTMOST entry, so a client-supplied left part cannot choose the bucket", () => {
     expect(clientIpKey("1.1.1.1, 2.2.2.2, 203.0.113.9", true)).toBe("ip:203.0.113.9");
     expect(clientIpKey("spoofed, 203.0.113.9", true)).toBe("ip:203.0.113.9");
-    expect(clientIpKey("2001:db8::1", true)).toBe("ip:2001:db8::1");
+  });
+  it("keys IPv6 on its /64 (one client usually holds the whole prefix, F6)", () => {
+    expect(clientIpKey("2001:db8::1", true)).toBe("ip6:2001:db8:0:0::/64");
+    expect(clientIpKey("2001:db8::ffff:2", true)).toBe("ip6:2001:db8:0:0::/64");
+    expect(clientIpKey("2001:0DB8:0000:0001:aaaa:bbbb:cccc:dddd", true)).toBe(
+      "ip6:2001:db8:0:1::/64"
+    );
+    expect(clientIpKey("2001:db8:0:2::9", true)).not.toBe(clientIpKey("2001:db8:0:1::9", true));
+  });
+  it("treats an IPv4-mapped IPv6 address as the IPv4 client", () => {
+    expect(clientIpKey("::ffff:203.0.113.9", true)).toBe("ip:203.0.113.9");
   });
   it("uses the shared bucket for a malformed rightmost entry", () => {
     expect(clientIpKey("203.0.113.9, not-an-ip", true)).toBe(SHARED_BUCKET);
@@ -36,6 +47,21 @@ describe("clientIpKey (Fable ruling (b))", () => {
     for (const v of [undefined, "", "true", "1", "Rightmost", "rightmost "]) {
       expect(parseTrustXff(v)).toBe(false);
     }
+  });
+});
+
+describe("ipv6Prefix64", () => {
+  it.each([
+    ["::1", "0:0:0:0"],
+    ["fe80::1%eth0", "fe80:0:0:0"],
+    ["2001:db8:1:2:3:4:5:6", "2001:db8:1:2"],
+    ["64:ff9b::192.0.2.33", "64:ff9b:0:0"],
+    ["2001:db8:a:b::", "2001:db8:a:b"],
+  ])("%s -> %s", (addr, want) => {
+    expect(ipv6Prefix64(addr)).toBe(want);
+  });
+  it("returns null for anything that is not IPv6", () => {
+    for (const v of ["203.0.113.9", "", "nope", "2001:db8:::1"]) expect(ipv6Prefix64(v)).toBeNull();
   });
 });
 
@@ -125,5 +151,20 @@ describe("AuthThrottle", () => {
     const t = new AuthThrottle(limits, c.now);
     for (let i = 0; i < 500; i += 1) t.recordFailure(emailKey(`u${i}@x.y`), SHARED_BUCKET);
     expect(t.size()).toBeLessThanOrEqual(limits.maxEntries);
+  });
+
+  it("bounds the IP windows and audit markers too, and never drops the shared bucket (F6)", () => {
+    const c = clock();
+    const limits = { ...DEFAULT_LIMITS, maxEntries: 50 };
+    const t = new AuthThrottle(limits, c.now);
+    t.recordFailure(e, SHARED_BUCKET);
+    for (let i = 0; i < 500; i += 1) {
+      t.recordFailure(e, `ip:10.0.${Math.floor(i / 250)}.${i % 250}`);
+      t.shouldAudit("failed", `ip:10.1.${Math.floor(i / 250)}.${i % 250}`);
+    }
+    expect(t.size()).toBeLessThanOrEqual(limits.maxEntries);
+    // The shared bucket's failures survived the flood of distinct keys.
+    for (let i = 1; i < limits.sharedMaxFailures; i += 1) t.recordFailure(e, SHARED_BUCKET);
+    expect(t.check(emailKey("other@x.y"), SHARED_BUCKET).allowed).toBe(false);
   });
 });

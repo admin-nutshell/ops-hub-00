@@ -47,9 +47,11 @@ name: Provision dashboard auth env (ADR-0011 PR 3) -- no redeploy
 # Idempotent: delete-then-set per key (Coolify's POST appends, T-104/T-122);
 # duplicates are judged per (key, is_preview), T-122's corrected model.
 #
-# Rollback: DELETE the four rows on the app (Coolify UI or API). Because no
-# code reads them before PR 4 and nothing is restarted, removing them returns
-# exactly today's state.
+# Rollback: since ADR-0011 PR 4a the dashboard code READS these rows, and an
+# UNSET DASHBOARD_AUTH means `enforce` (fail closed). Deleting the rows on an
+# app running PR 4a or later therefore makes it return 503 on every page. The
+# rollback is to keep (or set) DASHBOARD_AUTH=off, not to delete it. Deleting
+# the other three rows under `off` only turns off the /login page.
 
 on:
   workflow_dispatch:

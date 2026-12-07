@@ -4,7 +4,10 @@
 #   docker build -f web/Dockerfile -t ops-hub-dashboard .
 # (run from the repo root, not from inside web/).
 
-FROM node:20-slim AS deps
+# Node 22: @supabase/supabase-js (ADR-0011 PR 4a, dashboard sign-in) declares
+# engines node >=22. Applies to this dashboard image only; the backend's root
+# Dockerfile is unchanged.
+FROM node:22-slim AS deps
 WORKDIR /app
 RUN npm install -g pnpm@10
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -19,7 +22,7 @@ COPY web/ ./web/
 RUN pnpm --filter ops-hub-dashboard build
 
 # Runtime: Next.js standalone output — self-contained, no monorepo checkout needed.
-FROM node:20-slim AS runtime
+FROM node:22-slim AS runtime
 WORKDIR /app
 # HOSTNAME must be 0.0.0.0 -- Next.js standalone's server.js binds to
 # process.env.HOSTNAME, and Docker sets HOSTNAME=<container-id> by default

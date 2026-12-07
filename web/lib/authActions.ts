@@ -4,6 +4,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import {
   authPagesAvailable,
+  classifySignInError,
   isTrustedAuthOrigin,
   safeNextPath,
   validateLoginInput,
@@ -69,17 +70,29 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
     return { error: THROTTLED };
   }
 
-  const supabase = createAuthClient(cfg, await requestCookieJar());
+  let supabase: ReturnType<typeof createAuthClient>;
+  try {
+    supabase = createAuthClient(cfg, await requestCookieJar());
+  } catch {
+    return { error: UNAVAILABLE };
+  }
+
   let userId: string | null = null;
+  let failure: "invalid_credentials" | "unavailable" | null = null;
   try {
     const { data, error } = await supabase.auth.signInWithPassword({
       email: input.value.email,
       password: input.value.password,
     });
     if (!error && data.user) userId = data.user.id;
+    else failure = classifySignInError(error);
   } catch {
-    userId = null;
+    failure = "unavailable";
   }
+
+  // Supabase errors other than a wrong password (429, 5xx, network, …) are
+  // not counted as failures and not audited as invalid_credentials.
+  if (!userId && failure !== "invalid_credentials") return { error: UNAVAILABLE };
 
   if (!userId) {
     throttle.recordFailure(eKey, ipKey);
@@ -91,8 +104,13 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
 
   let member = false;
   try {
-    member = (await checkMembershipAndEnsureProfile(authPool(), { projectId: cfg.projectId, userId }))
-      .member;
+    member = (
+      await checkMembershipAndEnsureProfile(
+        authPool(),
+        { projectId: cfg.projectId, userId },
+        { ensureProfile: true }
+      )
+    ).member;
   } catch {
     // The check itself failed (e.g. database down): deny, revoke the new
     // session, and record it as an error, NOT as "not a member".
@@ -115,7 +133,12 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
 export async function signOut(): Promise<void> {
   const cfg = getAuthConfig();
   if (!authPagesAvailable(cfg) || !(await originOk())) redirect("/login");
-  const supabase = createAuthClient(cfg, await requestCookieJar());
+  let supabase: ReturnType<typeof createAuthClient>;
+  try {
+    supabase = createAuthClient(cfg, await requestCookieJar());
+  } catch {
+    redirect("/login");
+  }
   const s = await validateSession(supabase, cfg);
   // scope "local": revoke THIS session's refresh tokens server-side and clear
   // the cookies. "Sign out everywhere" (scope global) is PR 5's profile page.

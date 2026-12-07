@@ -410,3 +410,51 @@ export function validateLoginInput(
   }
   return { ok: true, value: { email: e, password } };
 }
+
+// ---------------------------------------------------------------------------
+// Response headers for proxy-handled responses
+// ---------------------------------------------------------------------------
+
+export type HeaderKind = "auth-page" | "redirect";
+
+/**
+ * `Cache-Control: no-store` on every proxy-handled auth response.
+ *
+ * Referrer-Policy:
+ *  - `auth-page` → `same-origin`. Under `no-referrer` a browser sends a form
+ *    POST with `Origin: null` (Fetch spec, "append a request Origin header"),
+ *    so the Server Action origin check and isTrustedAuthOrigin would refuse
+ *    every sign-in. `same-origin` still sends no Referer to any other site.
+ *  - `redirect` (token scrub, login redirect, 401/503) → `no-referrer`.
+ * PR 4b note: /auth/confirm carries `token_hash` in its URL, so its
+ * "Continue" must be a hydrated Server Action (a same-origin POST); the
+ * token must never ride a Referer to another origin.
+ */
+export function securityHeadersFor(kind: HeaderKind): Record<string, string> {
+  return {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": kind === "auth-page" ? "same-origin" : "no-referrer",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Sign-in error classification (what counts as a throttled failure)
+// ---------------------------------------------------------------------------
+
+/**
+ * Only a genuine wrong-password answer counts as a failure for the throttle
+ * and is audited as `invalid_credentials`: HTTP 400 with GoTrue's
+ * `invalid_credentials` code (auth-js maps `error_code` → `code`). Older
+ * servers that send no code are matched on the fixed GoTrue message, so the
+ * throttle can never be silently disabled by a missing code. Everything else
+ * (429, 5xx, network, unconfirmed email, …) is `unavailable`: shown as "not
+ * available", not counted, not audited as a bad password.
+ */
+export function classifySignInError(err: unknown): "invalid_credentials" | "unavailable" {
+  if (!err || typeof err !== "object") return "unavailable";
+  const { status, code, message } = err as { status?: unknown; code?: unknown; message?: unknown };
+  if (status !== 400) return "unavailable";
+  if (code === "invalid_credentials") return "invalid_credentials";
+  if (code === undefined && message === "Invalid login credentials") return "invalid_credentials";
+  return "unavailable";
+}

@@ -16,7 +16,9 @@
  * The WHERE clause repeats those conditions; the policy is the real gate.
  *
  * Only after the check passes is the profile row created lazily (F11):
- * `insert … on conflict do nothing`. Roles never live in `profiles`.
+ * `insert … on conflict do nothing`. That write happens only when the caller
+ * asks for it (`ensureProfile: true`, used by sign-in); the per-request gate
+ * (`requireMember`) is read-only. Roles never live in `profiles`.
  */
 
 import type { Pool } from "pg";
@@ -27,7 +29,8 @@ export type MembershipResult = { member: true; role: string } | { member: false 
 
 export async function checkMembershipAndEnsureProfile(
   pool: Pool,
-  scope: { projectId: string; userId: string }
+  scope: { projectId: string; userId: string },
+  opts: { ensureProfile: boolean } = { ensureProfile: true }
 ): Promise<MembershipResult> {
   // Fail closed on anything that is not a uuid: never let a malformed value
   // reach set_config (where '' would mean "unset" and deny anyway, but be explicit).
@@ -45,18 +48,27 @@ export async function checkMembershipAndEnsureProfile(
     );
     if (r.rowCount !== 1) {
       await client.query("ROLLBACK");
+      client.release();
       return { member: false };
     }
-    await client.query(
-      "INSERT INTO profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
-      [scope.userId]
-    );
+    if (opts.ensureProfile) {
+      await client.query(
+        "INSERT INTO profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+        [scope.userId]
+      );
+    }
     await client.query("COMMIT");
+    client.release();
     return { member: true, role: r.rows[0].role };
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => undefined);
+    try {
+      await client.query("ROLLBACK");
+      client.release();
+    } catch (rollbackErr) {
+      // A connection that cannot even roll back is broken: destroy it rather
+      // than return it to the pool mid-transaction.
+      client.release(rollbackErr instanceof Error ? rollbackErr : true);
+    }
     throw err;
-  } finally {
-    client.release();
   }
 }

@@ -48,12 +48,34 @@ function urlPathOf(file: string): string {
 }
 
 describe("route coverage: gated or explicitly public", () => {
-  const pages = appFiles.filter((p) => /\/page\.tsx?$/.test(p.split(sep).join("/")));
-  const routes = appFiles.filter((p) => /\/route\.ts$/.test(p.split(sep).join("/")));
+  const posix = (p: string) => p.split(sep).join("/");
+  // Any file Next would render as a page, whatever the extension (F7).
+  const pages = appFiles.filter((p) => /\/page\.(ts|tsx|js|jsx|mdx)$/.test(posix(p)));
+  const routes = appFiles.filter((p) => /\/route\.(ts|tsx|js|jsx)$/.test(posix(p)));
+  // Parallel-route fallbacks and templates also render content.
+  const otherRenderers = appFiles.filter((p) =>
+    /\/(default|template)\.(ts|tsx|js|jsx|mdx)$/.test(posix(p))
+  );
 
   it("found the pages and routes (guards against a vacuous pass)", () => {
     expect(pages.length).toBeGreaterThanOrEqual(3);
     expect(routes.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("has no Pages Router directory (it would bypass the app/ route groups)", () => {
+    for (const d of ["pages", join("src", "pages")]) {
+      let exists = false;
+      try {
+        exists = statSync(join(WEB, d)).isDirectory();
+      } catch {
+        exists = false;
+      }
+      expect(exists, d).toBe(false);
+    }
+  });
+
+  it("any default.* or template.* sits inside (protected)", () => {
+    for (const p of otherRenderers) expect(rel(p).startsWith("(protected)/"), rel(p)).toBe(true);
   });
 
   it.each(pages.map((p) => [rel(p), p]))(
@@ -67,7 +89,10 @@ describe("route coverage: gated or explicitly public", () => {
         // Page-level gate too (a layout is not guaranteed to re-run on every navigation).
         const src = read(p);
         expect(src).toContain("const blocked = await gatePage();");
-        expect(src.indexOf("await gatePage()")).toBeLessThan(src.indexOf("return ("));
+        expect(src).toContain("if (blocked) return blocked;");
+        expect(src.indexOf("if (blocked) return blocked;")).toBeLessThan(src.indexOf("return ("));
+        // Never statically pre-rendered (a build-time render would skip the gate).
+        expect(src).toContain('export const dynamic = "force-dynamic";');
       }
     }
   );
@@ -92,9 +117,25 @@ describe("route coverage: gated or explicitly public", () => {
     (_r, p) => {
       const src = read(p);
       expect(src).toMatch(/from "(\.\.\/)+lib\/writeQueries"/);
-      expect(src).not.toMatch(/from "(\.\.\/)+\.\.\/src\//);
+      // Import allowlist (F7): nothing else can reach a database or a client.
+      const imports = [...src.matchAll(/^import [^;]*? from "([^"]+)";?$/gm)].map((m) => m[1]);
+      expect(imports.length).toBeGreaterThan(0);
+      for (const spec of imports) {
+        expect(
+          spec === "next/server" || /^(\.\.\/)+lib\/(writeQueries|apiRoute)$/.test(spec),
+          spec
+        ).toBe(true);
+      }
+      expect(src).not.toMatch(/\brequire\(|import\(/);
     }
   );
+
+  it('"use server" appears only in lib/authActions.ts', () => {
+    const users = webFiles
+      .filter((p) => /["']use server["']/.test(read(p)))
+      .map((p) => relative(WEB, p).split(sep).join("/"));
+    expect(users).toEqual(["lib/authActions.ts"]);
+  });
 
   it("every exported writeQueries binding runs the membership gate first", () => {
     const src = read(join(WEB, "lib", "writeQueries.ts"));
@@ -119,6 +160,24 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
     expect(src.indexOf("validateSession(")).toBeGreaterThan(src.indexOf("createAuthClient(cfg"));
   });
 
+  it("auth pages get the auth-page headers (Referrer-Policy same-origin, F5)", () => {
+    const src = read(join(WEB, "proxy.ts"));
+    expect(src).toContain(
+      'case "auth-page":\n      return withHeaders(NextResponse.next(), "auth-page");'
+    );
+  });
+
+  it("a client constructor failure is a 503 / UNAVAILABLE, never an unhandled 500 (F1)", () => {
+    const proxy = read(join(WEB, "proxy.ts"));
+    expect(proxy).toMatch(/try \{\n\s+supabase = createAuthClient\(cfg,/);
+    expect(proxy).toMatch(/\} catch \{\n[^}]*return unavailable\(pathname\);/);
+    const actions = read(join(WEB, "lib", "authActions.ts"));
+    const calls = [...actions.matchAll(/createAuthClient\(/g)].length;
+    const guarded = [...actions.matchAll(/try \{\n\s+supabase = createAuthClient\(/g)].length;
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(guarded).toBe(calls);
+  });
+
   it("requireMember returns { kind: 'off' } as its first decision, before any client or query", () => {
     const src = read(join(WEB, "lib", "auth.ts"));
     const body = src.slice(src.indexOf("export const requireMember = cache(async"));
@@ -130,6 +189,14 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
       "const cfg = getAuthConfig();",
       'if (cfg.mode === "off") return { kind: "off" };',
     ]);
+  });
+
+  it("the per-request gate never writes; only sign-in ensures the profile row (F8)", () => {
+    const auth = read(join(WEB, "lib", "auth.ts"));
+    expect(auth).toMatch(/checkMembershipAndEnsureProfile\([^;]*\{ ensureProfile: false \}/);
+    expect(auth).not.toContain("ensureProfile: true");
+    const actions = read(join(WEB, "lib", "authActions.ts"));
+    expect(actions).toMatch(/checkMembershipAndEnsureProfile\([^;]*\{ ensureProfile: true \}/);
   });
 
   it("TopBar renders today's exact markup unless a member is signed in", () => {

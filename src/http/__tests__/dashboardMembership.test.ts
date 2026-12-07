@@ -61,6 +61,27 @@ describe("checkMembershipAndEnsureProfile", () => {
     expect(calls.at(-1)?.sql).toBe("ROLLBACK");
   });
 
+  it("releases the client on the non-member path (no pool leak)", async () => {
+    const { pool, client } = fakePool([]);
+    await checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER });
+    expect(client.release).toHaveBeenCalledOnce();
+    expect(client.release).toHaveBeenCalledWith();
+  });
+
+  it("with ensureProfile:false (the per-request gate) it reads only and never writes profiles (F8)", async () => {
+    const { pool, client, calls } = fakePool([{ role: "viewer" }]);
+    expect(
+      await checkMembershipAndEnsureProfile(
+        pool as never,
+        { projectId: PROJECT, userId: USER },
+        { ensureProfile: false }
+      )
+    ).toEqual({ member: true, role: "viewer" });
+    expect(calls.some((c) => /profiles/.test(c.sql))).toBe(false);
+    expect(calls.at(-1)?.sql).toBe("COMMIT");
+    expect(client.release).toHaveBeenCalledOnce();
+  });
+
   it("denies when more than one row comes back (never guess)", async () => {
     const { pool } = fakePool([{ role: "owner" }, { role: "owner" }]);
     expect(
@@ -91,5 +112,17 @@ describe("checkMembershipAndEnsureProfile", () => {
     ).rejects.toThrow("boom");
     expect(calls.at(-1)?.sql).toBe("ROLLBACK");
     expect(client.release).toHaveBeenCalledOnce();
+    expect(client.release).toHaveBeenCalledWith();
+  });
+
+  it("destroys the connection (release(err)) when ROLLBACK itself fails (F8)", async () => {
+    const { pool, client } = fakePool([{ role: "owner" }], {
+      failOn: /FROM dashboard_members|ROLLBACK/,
+    });
+    await expect(
+      checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER })
+    ).rejects.toThrow("boom");
+    expect(client.release).toHaveBeenCalledOnce();
+    expect(client.release.mock.calls[0][0]).toBeInstanceOf(Error);
   });
 });

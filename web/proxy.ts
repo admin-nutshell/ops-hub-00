@@ -4,6 +4,8 @@ import {
   decideProxyPre,
   isApiPath,
   loginRedirectPath,
+  securityHeadersFor,
+  type HeaderKind,
 } from "../src/http/dashboardAuth";
 import { auditAuth, createAuthClient, validateSession } from "./lib/authCore";
 
@@ -16,14 +18,20 @@ import { auditAuth, createAuthClient, validateSession } from "./lib/authCore";
 // any Supabase client exists — no network call, no cookie, no database query.
 // That is exactly today's behaviour (basic auth only).
 
-const NO_STORE_HEADERS: Record<string, string> = {
-  "Cache-Control": "no-store",
-  "Referrer-Policy": "no-referrer",
-};
-
-function withHeaders(res: NextResponse): NextResponse {
-  for (const [k, v] of Object.entries(NO_STORE_HEADERS)) res.headers.set(k, v);
+// Cache-Control: no-store everywhere here. Referrer-Policy is `same-origin`
+// on the auth pages (a form POST under `no-referrer` is sent with
+// `Origin: null`, which the Server Action origin check and
+// isTrustedAuthOrigin would both refuse) and `no-referrer` on redirects and
+// errors. See securityHeadersFor in src/http/dashboardAuth.ts.
+function withHeaders(res: NextResponse, kind: HeaderKind = "redirect"): NextResponse {
+  for (const [k, v] of Object.entries(securityHeadersFor(kind))) res.headers.set(k, v);
   return res;
+}
+
+function unavailable(pathname: string): NextResponse {
+  return isApiPath(pathname)
+    ? withHeaders(NextResponse.json({ ok: false, error: "auth unavailable" }, { status: 503 }))
+    : withHeaders(new NextResponse("Service Unavailable", { status: 503 }));
 }
 
 export async function proxy(request: NextRequest): Promise<NextResponse> {
@@ -40,11 +48,9 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
       // 303 to a clean URL; the token never reaches a page, a log line or a Referer.
       return withHeaders(NextResponse.redirect(new URL("/login", request.url), 303));
     case "unavailable":
-      return isApiPath(pathname)
-        ? withHeaders(NextResponse.json({ ok: false, error: "auth unavailable" }, { status: 503 }))
-        : withHeaders(new NextResponse("Service Unavailable", { status: 503 }));
+      return unavailable(pathname);
     case "auth-page":
-      return withHeaders(NextResponse.next());
+      return withHeaders(NextResponse.next(), "auth-page");
     case "check-session":
       break;
   }
@@ -52,19 +58,27 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   // enforce + protected path: refresh the session (cookies written to BOTH the
   // request, so Server Components see fresh tokens, and the response).
   let response = NextResponse.next({ request });
-  const supabase = createAuthClient(cfg, {
-    getAll: () => request.cookies.getAll().map((c) => ({ name: c.name, value: c.value })),
-    set: (name, value, options) => {
-      request.cookies.set(name, value);
-      // Re-create the response so it forwards the updated request cookies,
-      // carrying over every Set-Cookie already added (a session is several
-      // chunked cookies; dropping one would corrupt it).
-      const already = response.cookies.getAll();
-      response = NextResponse.next({ request });
-      for (const c of already) response.cookies.set(c);
-      response.cookies.set(name, value, options);
-    },
-  });
+  let supabase: ReturnType<typeof createAuthClient>;
+  try {
+    supabase = createAuthClient(cfg, {
+      getAll: () => request.cookies.getAll().map((c) => ({ name: c.name, value: c.value })),
+      set: (name, value, options) => {
+        request.cookies.set(name, value);
+        // Re-create the response so it forwards the updated request cookies,
+        // carrying over every Set-Cookie already added (a session is several
+        // chunked cookies; dropping one would corrupt it).
+        const already = response.cookies.getAll();
+        response = NextResponse.next({ request });
+        for (const c of already) response.cookies.set(c);
+        response.cookies.set(name, value, options);
+      },
+    });
+  } catch {
+    // A client that cannot be built (bad URL/key shape) is a 503, never an
+    // unhandled 500 and never a pass.
+    console.error("[dashboard-auth] proxy could not create the auth client (denying)");
+    return unavailable(pathname);
+  }
 
   const session = await validateSession(supabase, cfg);
   const deny = (): NextResponse => {

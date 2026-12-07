@@ -55,10 +55,12 @@ export const requireMember = cache(async (): Promise<GateResult> => {
     // Expired sessions are revoked by web/proxy.ts (it can clear cookies);
     // here they are simply denied.
     if (!s || s.expired) return { kind: "unauthenticated" };
-    const m = await checkMembershipAndEnsureProfile(authPool(), {
-      projectId: cfg.projectId,
-      userId: s.userId,
-    });
+    // Read-only on every request; the profile row is created at sign-in.
+    const m = await checkMembershipAndEnsureProfile(
+      authPool(),
+      { projectId: cfg.projectId, userId: s.userId },
+      { ensureProfile: false }
+    );
     if (!m.member) return { kind: "forbidden" };
     return { kind: "member", userId: s.userId, email: s.email, role: m.role };
   } catch {

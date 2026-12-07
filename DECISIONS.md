@@ -10002,4 +10002,13 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   Precondition recorded: prod has no DASHBOARD_AUTH row (unset = enforce); it must get
   `off` before any prod dashboard redeploy after 4a.
 -> docs/adr/0011-dashboard-user-accounts.md ("PR 4 notes")
+2026-12-07 [Tech Lead] Security Lead (Fable) reviewed 4a at 1e92368: approve with
+  conditions. F1-F8 applied in 4a: dashboard image on Node 22 (backend unchanged); client
+  construction failures give 503 / "not available"; four-mode smoke script; same-origin
+  Referrer-Policy on auth pages; only 400 invalid_credentials counts as a failure; IPv6
+  keyed on /64; bounded pruning; profile row written at sign-in only; stronger static
+  checks; corrected rollback note. Hard gate recorded: the prod-UUID PR adds a
+  provision-ops-dashboard-prod.yml pre-flight (exactly one DASHBOARD_AUTH row) before any
+  prod dispatch. Moved to 4b: atomic reserve() + concurrency test (F3), break-glass
+  runbook (F4), hydrated /auth/confirm action (F5).
 ```

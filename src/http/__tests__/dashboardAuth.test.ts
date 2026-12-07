@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildRedirectTo,
+  classifySignInError,
   cookieNameFor,
   decideProxyPre,
   decodeJwtPayloadUnverified,
@@ -16,6 +17,7 @@ import {
   parsePublicUrl,
   resolveAuthConfig,
   safeNextPath,
+  securityHeadersFor,
   sessionStartFromAmr,
   validateLoginInput,
   type AuthConfig,
@@ -433,3 +435,48 @@ describe("validateLoginInput", () => {
 // Keep the type in use so a shape change is caught here.
 const _typecheck: AuthConfig["mode"] = "off";
 void _typecheck;
+
+describe("securityHeadersFor (F5)", () => {
+  it("auth pages use same-origin so the sign-in POST keeps a real Origin header", () => {
+    // Under `no-referrer` a form POST is sent with `Origin: null` (Fetch spec),
+    // which the Server Action origin check and isTrustedAuthOrigin both refuse.
+    expect(securityHeadersFor("auth-page")).toEqual({
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "same-origin",
+    });
+  });
+  it("redirects and errors send no referrer at all", () => {
+    expect(securityHeadersFor("redirect")).toEqual({
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    });
+  });
+});
+
+describe("classifySignInError (F6)", () => {
+  it("counts only a 400 invalid_credentials as a password failure", () => {
+    expect(classifySignInError({ status: 400, code: "invalid_credentials", message: "x" })).toBe(
+      "invalid_credentials"
+    );
+    // Older servers without a code: the fixed GoTrue message.
+    expect(classifySignInError({ status: 400, message: "Invalid login credentials" })).toBe(
+      "invalid_credentials"
+    );
+  });
+  it.each([
+    ["rate limited", { status: 429, code: "over_request_rate_limit" }],
+    ["server error", { status: 500, code: "unexpected_failure" }],
+    ["network (no status)", { message: "fetch failed" }],
+    ["unconfirmed email", { status: 400, code: "email_not_confirmed" }],
+    [
+      "400 with another code",
+      { status: 400, code: "validation_failed", message: "Invalid login credentials" },
+    ],
+    ["invalid_credentials with the wrong status", { status: 401, code: "invalid_credentials" }],
+    ["string status", { status: "400", code: "invalid_credentials" }],
+    ["null", null],
+    ["a string", "Invalid login credentials"],
+  ])("%s is unavailable, not a counted failure", (_l, err) => {
+    expect(classifySignInError(err)).toBe("unavailable");
+  });
+});

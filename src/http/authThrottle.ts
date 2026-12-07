@@ -58,8 +58,39 @@ export function clientIpKey(xff: string | null | undefined, trustRightmost: bool
   if (!trustRightmost || !xff) return SHARED_BUCKET;
   const parts = xff.split(",").map((s) => s.trim());
   const last = parts[parts.length - 1];
-  if (!last || isIP(last) === 0) return SHARED_BUCKET;
-  return `ip:${last}`;
+  if (!last) return SHARED_BUCKET;
+  const kind = isIP(last);
+  if (kind === 4) return `ip:${last}`;
+  if (kind === 6) {
+    // IPv4-mapped (::ffff:a.b.c.d) is the IPv4 client.
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(last);
+    if (mapped && isIP(mapped[1]) === 4) return `ip:${mapped[1]}`;
+    // One client usually holds a whole /64, so key IPv6 on its /64 prefix.
+    const prefix = ipv6Prefix64(last);
+    return prefix ? `ip6:${prefix}::/64` : SHARED_BUCKET;
+  }
+  return SHARED_BUCKET;
+}
+
+/** First four hextets of a valid IPv6 address, normalised (lower-case, no leading zeros). */
+export function ipv6Prefix64(addr: string): string | null {
+  if (isIP(addr) !== 6) return null;
+  let a = addr.toLowerCase();
+  const zone = a.indexOf("%");
+  if (zone >= 0) a = a.slice(0, zone);
+  // An embedded IPv4 tail occupies the last 32 bits; it never affects the /64.
+  a = a.replace(/:(\d{1,3}(?:\.\d{1,3}){3})$/, ":0:0");
+  const [head, tail] = a.includes("::") ? a.split("::") : [a, null];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const fill = tail === null ? 0 : 8 - h.length - t.length;
+  if (fill < 0) return null;
+  const groups = [...h, ...Array<string>(fill).fill("0"), ...t];
+  if (groups.length !== 8) return null;
+  return groups
+    .slice(0, 4)
+    .map((g) => parseInt(g, 16).toString(16))
+    .join(":");
 }
 
 export function parseTrustXff(raw: string | undefined): boolean {
@@ -133,6 +164,7 @@ export class AuthThrottle {
    */
   shouldAudit(kind: string, key: string): boolean {
     const t = this.now();
+    this.prune(t);
     const k = `${kind}|${key}`;
     const last = this.audited.get(k);
     if (last !== undefined && t - last < this.limits.ipWindowMs) return false;
@@ -157,13 +189,19 @@ export class AuthThrottle {
     for (const [k, v] of this.audited) {
       if (t - v >= this.limits.ipWindowMs) this.audited.delete(k);
     }
-    // Still full (a flood of distinct keys): drop the oldest email entries.
-    // Dropping state can only make the throttle more lenient for those keys,
-    // never lock out a key that was not locked; the IP/shared caps still hold.
-    while (this.emails.size + this.ips.size + this.audited.size >= this.limits.maxEntries) {
-      const first = this.emails.keys().next();
-      if (first.done) break;
-      this.emails.delete(first.value);
+    // Still full (a flood of distinct keys): drop the oldest entries, audit
+    // markers first, then email entries, then IP windows (Map keeps insertion
+    // order). Dropping state can only make the throttle more lenient for the
+    // dropped keys, never lock out a key that was not locked. The shared
+    // bucket is never dropped, so its cap always holds.
+    const over = () =>
+      this.emails.size + this.ips.size + this.audited.size >= this.limits.maxEntries;
+    for (const map of [this.audited, this.emails, this.ips] as Map<string, unknown>[]) {
+      for (const k of [...map.keys()]) {
+        if (!over()) return;
+        if (map === this.ips && k === SHARED_BUCKET) continue;
+        map.delete(k);
+      }
     }
   }
 }
