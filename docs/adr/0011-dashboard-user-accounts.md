@@ -17,7 +17,7 @@
 - **The only gate is Traefik basic auth.** It is one shared `opsadmin` credential, applied as a Coolify label. The app cannot change it (that needs the Coolify token, which must never be in the app).
 - **Staging and prod share one Supabase project (ADR-0005).** That means one `auth.users` pool, one Auth config, one SMTP config, one Site URL and one redirect list. A migration lands in both environments at once.
 - **12 existing RLS policies name the `authenticated` role.** Their scope helpers read top-level JWT claims (`tenant_id`, `project_id`, `product_id`) first, then fall back to the GUC. Supabase Auth JWTs carry none of these claims, so 11 policies deny. **One does not:** `eval_gate_runs_select` (`20260704010000_t58_agent_cost_eval_health.sql` L148–150) allows `project_id is null`. Every `project_id IS NULL` row of `eval_gate_runs` is therefore readable today by *any* Supabase user through the Data API (C1). Supabase's default grants also give `anon` and `authenticated` broad table privileges, so RLS is the only barrier.
-- **No Supabase Auth SMTP config is in the repo.** The built-in mailer is test-only. Company mail is now Hostinger, and FreeScout ingests the `info@` and `support@` mailboxes.
+- **No Supabase Auth SMTP config is in the repo.** The built-in mailer is test-only. Company mail is now Hostinger. FreeScout ingests `info@`; customer tickets go to `helpdesk@inatechshell.ca`, **not** `support@` (founder, 2026-12-07).
 - **Build and stack facts:**
   - The dashboard image is built in **public** GitHub Actions and pushed to ghcr, so any `NEXT_PUBLIC_*` value would be public.
   - `web/` has no test runner; testable logic lives in `src/` under root vitest.
@@ -84,6 +84,10 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
   - **FreeScout tables are skipped.** The revoke runs as `postgres`, and `postgres` cannot GRANT or REVOKE on tables owned by `freescout_user`. This means all tables owned by `freescout_user` in `public`, including `conversations`, `threads` and `customers` (t21 migration L35–37). If the Appendix (d) shows a grant there, it must be removed *as `freescout_user`*, via the FQ-34 path.
   - **Functions keep EXECUTE through `PUBLIC`.** So revoking EXECUTE from `anon`/`authenticated` is a no-op. That is acceptable only while no `SECURITY DEFINER` function exists in `public`. `main` has four helper functions, none of them SECURITY DEFINER. Appendix (g) checks this.
   - **Default privileges need proof.** Appendix (f) proves no default grant to anon/authenticated remains.
+  - **LiteLLM shares this database (found in the 2026-12-07 baseline).** There are 66 LiteLLM tables (`LiteLLM_*`, `_prisma_migrations`) in `public`. They are owned by `postgres`, have RLS off, and are not in `supabase/migrations`. Today anon and authenticated can touch none of them (Appendix (c2)).
+    - PR 2's revoke must not break LiteLLM. LiteLLM connects as its own database role; PR 2 confirms which role.
+    - Future LiteLLM schema upgrades can create new tables that inherit default privileges, so the (f) default-privilege revoke protects those too.
+  - **FreeScout tables have no row policies.** RLS is off on all 24 `freescout_user` tables, so they are protected *only* by having no anon/authenticated grants (Appendix (d)). PR 2 must not regress that, and its test asserts it.
 - **New-table grants.** First `revoke all … from anon, authenticated, ops_hub_app` (this cancels the default-privilege auto-grant). Then:
   - `profiles`: `grant select, insert (user_id, display_name), update (display_name) … to ops_hub_app`.
   - `dashboard_members`: `grant select … to ops_hub_app` only.
@@ -110,7 +114,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
 | Control | Decision |
 |---|---|
-| First account | Only after the Appendix check passes. The founder invites themself in the Supabase dashboard. The invite goes to a **personal mailbox, never `info@` or `support@`**, because FreeScout ingests those, so a reset or invite link would become a support ticket. The founder sets the password from the link. Then run the bootstrap SQL. No secret goes into chat, the repo, CI inputs or logs. |
+| First account | Only after the Appendix check passes. The founder invites themself in the Supabase dashboard. The founder's login email must **not be a mailbox FreeScout ingests (`helpdesk@`, `info@`)**, because a reset or invite link sent there would become a support ticket. The founder sets the password from the link. Then run the bootstrap SQL. No secret goes into chat, the repo, CI inputs or logs. |
 | Password policy | Supabase minimum length 14, plus an app-side 72-byte cap (the bcrypt limit). No composition rules. Turn on leaked-password protection if the plan offers it. |
 | Throttle (app path only) | Applies to sign-in, `/forgot-password` and the current-password re-check. There is a per-email cap with exponential backoff and a per-IP cap. The IP is the rightmost `X-Forwarded-For` entry, **only if PR 4 proves two facts**: (1) the app container is reachable only through Traefik (no published port); and (2) no CDN or other proxy sits in front of Traefik. If either can't be proven, the throttle falls back to one shared bucket plus the per-email cap. A missing header also goes into the shared bucket (fail closed). This is Fable's ruling (b). The throttle is in-memory for the single replica and must move to the DB before scaling out. Supabase's own limits are the control on the direct path (F7). |
 | Email verification | "Confirm email" on, and an invite counts as verification. Secure email change on. Changing email in the app is a non-goal for v1. |
@@ -151,8 +155,8 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
 **Sender: `support@inatechshell.ca`** (founder decision, overriding the `no-reply@` recommendation). The trade-offs, accepted:
 - That mailbox's password lives in Supabase → Authentication → SMTP. The founder types it there only; it never goes in chat, the repo or CI.
-- **On Hostinger a mailbox password is normally the same for sending and reading.** So the stored SMTP secret may be the key to the support inbox (customer mail), not just "can send". Anyone with Supabase dashboard access, or a leak of that setting, would get it. The founder confirms with Hostinger whether a send-only or app-specific credential exists. The founder may still accept this risk; the decision stands either way.
-- Replies to reset emails land in the support inbox, so FreeScout will ingest them.
+- **Confirm with Hostinger what the `support@` mailbox password unlocks.** A Hostinger mailbox password is normally the same for sending and reading. Anyone with Supabase dashboard access, or a leak of that setting, would get whatever it opens. The founder may accept this; the decision stands.
+- Replies to reset emails land in the `support@` mailbox. That is not the customer-ticket inbox (`helpdesk@`), so they do not become FreeScout tickets.
 
 Hostinger settings: host `smtp.hostinger.com`, port 465 (SSL), user = the full mailbox address. The founder confirms SPF, DKIM and DMARC are in place.
 
@@ -269,7 +273,7 @@ URL config:
 ### 9. Founder decisions (2026-12-06, direct)
 
 1. **MFA:** not in v1, added right after (PR 8), **within 30 days of prod go-live** (hard deadline). It is also required before a second user or before retiring opsadmin, if either comes sooner. If the deadline is missed: a FOUNDER_QUEUE entry is filed and no second user is added. **Now:** turn on 2-step login on the founder's Supabase account and on whichever provider hosts the personal mailbox.
-2. **Reset-email sender:** `support@inatechshell.ca`, with the trade-offs in §5. The founder's *account* email, where links are received, is a personal mailbox, not `info@` or `support@`.
+2. **Reset-email sender:** `support@inatechshell.ca`, with the trade-offs in §5. The founder's *account* (login) email must not be a mailbox FreeScout ingests (`helpdesk@`, `info@`).
 3. **Session:** up to 7 days; sign out everywhere is always available; the server revokes the session at expiry.
 
 ## Consequences
@@ -295,13 +299,14 @@ Run in the Supabase SQL Editor. **Run each query on its own (select only that qu
 | Query | Expected TODAY (baseline) | Expected after PR 2 |
 |---|---|---|
 | (a), (b) | Rows expected: Supabase default grants. Known; fixed by PR 2. Save the output. | **No rows** (FreeScout tables excluded; judged in (d)) |
-| (c) | **No rows.** Any row means a table without RLS that is reachable with the public key today: **STOP**. | **No rows** |
+| (c) | LiteLLM tables (names matching `LiteLLM_%` and `_prisma_migrations`) are a known, listed exception. **ANY other row: STOP.** | Same |
+| (c2) | **0 / 0**: anon and authenticated can touch none of the tables (c) lists | **0 / 0** |
 | (d) | **More than zero rows, all false.** Any `true` means a PIPEDA incident: **STOP**, and fix it as `freescout_user` (FQ-34 path). | Same: more than zero rows (proves the FreeScout tables were found), all false |
 | (e) | Rows expected: the 12 policies naming `authenticated`. Known; fixed by PR 2. Save the output. | **Zero rows in `public`** |
 | (f) | Rows expected: default grants. Known; fixed by PR 2. Save the output. | **No rows where `for_role` is anything other than `supabase_admin`.** `supabase_admin` rows are platform-owned and we cannot change them, so record them. Any real object they produce is caught by (a)/(b). |
 | (g) | **No rows** | **No rows** |
 | (h) | Information only: Supabase platform grants exist in `storage` | Information only |
-| (j) | **Zero** | Exactly the number of accounts the founder created (founder plus QA). Any other number: **STOP**. |
+| (j) | **Exactly 1**: the founder-created `support@` account, which has no membership | Exactly the accounts the founder created (that one, plus the founder login and QA accounts if separate). Any other number: **STOP**. |
 
 ```sql
 -- (a) effective table/view privileges for anon/authenticated in public (catches grants by ANY role), excluding FreeScout
@@ -329,6 +334,14 @@ from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind in ('r','p') and n.nspname = 'public' and not c.relrowsecurity
   and pg_get_userbyid(c.relowner) <> 'freescout_user'
 order by 1;
+
+-- (c2) of the RLS-off tables in (c), how many can anon / authenticated touch (expect 0 / 0)
+select count(*) as rls_off_tables,
+       count(*) filter (where has_table_privilege('anon', c.oid, 'select,insert,update,delete')) as anon_can_touch,
+       count(*) filter (where has_table_privilege('authenticated', c.oid, 'select,insert,update,delete')) as authenticated_can_touch
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r','p') and n.nspname = 'public' and not c.relrowsecurity
+  and pg_get_userbyid(c.relowner) <> 'freescout_user';
 
 -- (d) all objects owned by freescout_user (incl. conversations, threads, customers): full privilege list per role (>0 rows, all false)
 select n.nspname as schema, c.relname as table_name, c.relrowsecurity as rls_on,
@@ -368,6 +381,18 @@ where n.nspname = 'storage' and c.relkind in ('r','p','v')
   and has_table_privilege(r.role, c.oid, 'select,insert,update,delete')
 order by 1,2;
 
--- (j) existing Auth users (zero before the first invite; afterwards exactly founder + QA accounts)
+-- (j) existing Auth users (1 today: the founder-created support@ account; afterwards exactly the founder-created accounts)
 select count(*) as auth_users from auth.users;
 ```
+
+### Baseline results (2026-12-07)
+
+The founder ran these in the Supabase SQL Editor. Only counts and table names were recorded.
+
+- **Supabase settings:** sign-up was switched **off** by the founder on 2026-12-07, and 2-step login on the founder's Supabase account was set up the same day.
+- **(c):** 66 tables with RLS off, all owned by `postgres`, all LiteLLM (`LiteLLM_*` plus `_prisma_migrations`). This is the listed exception above; no other rows.
+- **(c2):** 66 / 0 / 0. Anon and authenticated can touch none of them, so they are not reachable today.
+- **(d):** 24 `freescout_user`-owned tables. Every `anon_any` and `authenticated_any` is false, and `rls_on` is false on all of them. The customer tables are protected only by having no grants (a locked door with no row policies). PR 2 must not regress this, and its test asserts it.
+- **(g):** no rows. There are no SECURITY DEFINER functions in `public`.
+- **(j):** 1 user: `support@inatechshell.ca`. The founder created it on 2026-12-04 and confirmed this. It has never signed in and has no membership.
+- **Not run on purpose:** (a), (b), (e) and (f). PR 2 runs them before and after applying.

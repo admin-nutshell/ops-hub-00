@@ -9934,3 +9934,26 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   is now the user).
 -> docs/adr/0011-dashboard-user-accounts.md
 ```
+
+### 2026-12-07 — ADR-0011 appendix baseline run recorded (founder-run, read-only)
+
+```
+2026-12-07 [Tech Lead] The founder ran the ADR-0011 appendix checks in the Supabase SQL
+  Editor. Only counts and table names were recorded.
+  - Sign-up was switched OFF and 2-step login was set up on the founder's Supabase account,
+    both today.
+  - (d): 24 freescout_user tables, all anon/authenticated privileges false, RLS off on all of
+    them. They are protected only by having no grants; PR 2 must not regress that, and its
+    test asserts it.
+  - (c): 66 RLS-off tables, all LiteLLM (LiteLLM_*, _prisma_migrations), owned by postgres,
+    in public of the same project. They are not in supabase/migrations.
+  - (c2): anon 0 / authenticated 0 of those 66, so they are not reachable today. They are a
+    listed exception in (c). PR 2 must not break LiteLLM (confirm its DB role). The
+    default-privilege revoke (f) covers tables that future LiteLLM upgrades create.
+  - (g): no SECURITY DEFINER functions in public.
+  - (j): 1 user, support@ (founder-created 2026-12-04, never signed in, no membership).
+  - (a), (b), (e), (f) were deliberately not run; PR 2 runs them before and after.
+  Customer tickets go to helpdesk@, not support@. The founder's login email must not be a
+  FreeScout-ingested mailbox (helpdesk@, info@).
+-> docs/adr/0011-dashboard-user-accounts.md (Appendix, "Baseline results (2026-12-07)")
+```
