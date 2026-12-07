@@ -34,7 +34,7 @@ function walk(dir: string): string[] {
   return out;
 }
 
-const webFiles = walk(WEB).filter((p) => /\.(ts|tsx|js|mjs)$/.test(p));
+const webFiles = walk(WEB).filter((p) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(p));
 const appFiles = walk(APP);
 const rel = (p: string) => relative(APP, p).split(sep).join("/");
 
