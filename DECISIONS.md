@@ -9920,9 +9920,13 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   - C2/C3: the direct Supabase path is the real perimeter. Sign-up off NOW; a read-only SQL
     check gates the first invite.
   Founder answers:
-  - MFA comes right after v1. It is mandatory before a second user or before opsadmin is
-    retired (whichever first), within 30 days of prod go-live. The login mailbox gets
-    Hostinger 2-step login now.
+  - MFA comes right after v1, HARD DEADLINE within 30 days of prod go-live (sooner if a
+    second user or opsadmin retirement comes first). If missed: a FOUNDER_QUEUE entry is
+    filed and no second user is added. 2-step login now on the founder's Supabase account
+    and on the provider hosting the personal mailbox.
+  Delta review (Fable, c1c755b): N1-N11 applied. The appendix SQL is corrected (FreeScout
+  tables live in public, owned by freescout_user; effective-privilege checks). It is run as
+  a baseline TODAY; any FreeScout exposure is a PIPEDA stop.
   - Reset emails are sent from support@. The account email is a personal mailbox.
   - Sessions last up to 7 days, with a server-side revoke at expiry.
   The Traefik basic-auth gate (opsadmin) STAYS as an outer lock.

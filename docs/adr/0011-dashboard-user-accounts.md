@@ -1,7 +1,7 @@
 # ADR-0011 — Dashboard User Accounts (Supabase Auth) + Profile Page
 
 - **Status:** Proposed.
-  - Security Lead (Fable) review: Approve with conditions, at head 999129d. Conditions C1–C6 and F7–F11 are applied below.
+  - Security Lead (Fable) review: Approve with conditions twice. The first review was at 999129d; C1–C6 and F7–F11 are applied below. The delta review was at c1c755b; N1–N11 are applied below, and items N4 and N1–N3 must be done before PR 2 starts.
   - Founder sign-off for this new capability class was given directly on 2026-12-06 (Option A, plus the decisions in §9).
 - **Date:** 2026-12-06
 - **Author:** Tech Lead
@@ -77,9 +77,13 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 - **Privilege cleanup (C1).** The same PR:
   - drops `authenticated` from all 12 existing policies that name it, recreating each `to ops_hub_app` only;
   - runs `revoke all on all tables, sequences, functions in schema public from anon, authenticated`;
-  - runs `alter default privileges in schema public revoke all … from anon, authenticated`.
+  - runs `alter default privileges for role postgres in schema public revoke all … from anon, authenticated`. The role is named explicitly.
 
   `service_role` is unaffected. Nothing in the repo uses `anon`/`authenticated` (verified: no `@supabase/*` client in `web/`, no Auth users).
+- **Limits of that cleanup (N3).** Three things the PR 2 revoke cannot do on its own:
+  - **FreeScout tables are skipped.** The revoke runs as `postgres`, and `postgres` cannot GRANT or REVOKE on tables owned by `freescout_user`. These are `conversations`/`threads` in `public` (t21 migration L35–37). If the Appendix (d) shows a grant there, it must be removed *as `freescout_user`*, via the FQ-34 path.
+  - **Functions keep EXECUTE through `PUBLIC`.** So revoking EXECUTE from `anon`/`authenticated` is a no-op. That is acceptable only while no `SECURITY DEFINER` function exists in `public`. `main` has four helper functions, none of them SECURITY DEFINER. Appendix (g) checks this.
+  - **Default privileges need proof.** Appendix (f) proves no default grant to anon/authenticated remains.
 - **New-table grants.** First `revoke all … from anon, authenticated, ops_hub_app` (this cancels the default-privilege auto-grant). Then:
   - `profiles`: `grant select, insert (user_id, display_name), update (display_name) … to ops_hub_app`.
   - `dashboard_members`: `grant select … to ops_hub_app` only.
@@ -95,7 +99,9 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 
 **The direct path to Supabase is the real perimeter (C2).** The publishable key and project ref are public by design. Anyone can call Supabase Auth (`/auth/v1/*`) and the Data API directly. Neither basic auth nor the app throttle sits on that path. Basic auth is a second lock on *the dashboard*, not a second factor on *the Supabase account*. The controls that actually cover that path are Supabase-side settings. The founder sets them, and §5 and the Appendix verify them:
 
-- Sign-up **off**, **now**, before any account exists (C3).
+- Sign-up **off**, **today** (not at merge), before any account exists (C3).
+- **Now:** 2-step login on the founder's **Supabase account**, because whoever holds that account controls every Auth setting (N6). It is also on the monthly checklist.
+- **Now:** 2-step login on **whichever provider hosts the founder's personal mailbox** (N7). If that provider is Hostinger, confirm that 2-step also covers IMAP/mail-app access; if it doesn't, require a strong, unique mailbox password.
 - Anonymous sign-ins off.
 - Every non-email provider off.
 - **Secure password change on**.
@@ -106,7 +112,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 |---|---|
 | First account | Only after the Appendix check passes. The founder invites themself in the Supabase dashboard. The invite goes to a **personal mailbox, never `info@` or `support@`**, because FreeScout ingests those, so a reset or invite link would become a support ticket. The founder sets the password from the link. Then run the bootstrap SQL. No secret goes into chat, the repo, CI inputs or logs. |
 | Password policy | Supabase minimum length 14, plus an app-side 72-byte cap (the bcrypt limit). No composition rules. Turn on leaked-password protection if the plan offers it. |
-| Throttle (app path only) | Applies to sign-in, `/forgot-password` and the current-password re-check. There is a per-email cap with exponential backoff and a per-IP cap. The IP is the rightmost `X-Forwarded-For` entry, *only after PR 4 confirms Traefik is the sole hop*. If the header is missing, the request goes into one shared bucket (fail closed). The throttle is in-memory for the single replica and must move to the DB before scaling out. Supabase's own limits are the control on the direct path (F7). |
+| Throttle (app path only) | Applies to sign-in, `/forgot-password` and the current-password re-check. There is a per-email cap with exponential backoff and a per-IP cap. The IP is the rightmost `X-Forwarded-For` entry, **only if PR 4 proves two facts**: (1) the app container is reachable only through Traefik (no published port); and (2) no CDN or other proxy sits in front of Traefik. If either can't be proven, the throttle falls back to one shared bucket plus the per-email cap. A missing header also goes into the shared bucket (fail closed). This is Fable's ruling (b). The throttle is in-memory for the single replica and must move to the DB before scaling out. Supabase's own limits are the control on the direct path (F7). |
 | Email verification | "Confirm email" on, and an invite counts as verification. Secure email change on. Changing email in the app is a non-goal for v1. |
 | Session lifetime | Founder decision: a **7-day** absolute max, measured from `amr`. JWT expiry is 1 h; refresh rotation and reuse detection are on. **At expiry the app revokes the session server-side** (`signOut`, scope local) as well as clearing the cookie. Without that, the refresh token stays valid at Supabase. If the plan offers Supabase time-box, enable it too. Residual risk: a refresh token stolen *before* expiry can be used directly against Supabase until revoked. "Sign out everywhere" is always available. |
 | CSRF / origin | Server Actions' Origin/Host check, plus SameSite=Lax, plus `isTrustedOrigin` on route handlers, including login and sign-out. `DASHBOARD_ALLOWED_ORIGINS` is **mandatory under `enforce`**: there is no same-host fallback, and if it is unset everything is denied (C5). |
@@ -115,7 +121,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 | Open redirect | `next` must be a relative path (starts with `/`, not `//` or `/\`, no scheme, including encoded variants). Otherwise the user goes to `/`. |
 | Change password | The app re-verifies the current password (throttled), then calls `updateUser`, then `signOut({ scope: 'others' })`. This check is **app-only**. On the direct path, Supabase's *Secure password change* setting (recent login or a reauthentication nonce) is the control. |
 | Forgot password | The page always replies "if that account exists, we sent a link". After a reset, other sessions are revoked and the membership check still applies. |
-| MFA | Founder decision: **not in v1, added right after**. It becomes mandatory before a second user *or* before the opsadmin gate is retired, whichever comes first, with a target of ≤ 30 days after prod go-live. TOTP (free in Supabase), enforced at `aal2`. Until then, the password plus Supabase's own limits are the only controls on the direct path. That is an accepted, time-boxed risk. **Now:** the founder's personal login mailbox must have 2-step login at Hostinger, because whoever controls that mailbox controls password resets. |
+| MFA | Founder decision: **not in v1, added right after** (PR 8, TOTP, enforced at `aal2`). **Hard deadline: within 30 days of prod go-live**, and in any case before a second user or before the opsadmin gate is retired, whichever comes first. **If the deadline is missed:** a FOUNDER_QUEUE entry is filed, and no second user is added until MFA ships (N5). Until then, the password plus Supabase's own limits are the only controls on the direct path; that is an accepted, time-boxed risk. Mailbox and Supabase-account 2-step login: see the "now" list above. |
 | Audit | One `audit_log` row per event: pinned `project_id`, `tenant_id` NULL. Actor is `user:<uuid>`, or `anonymous` for failed or throttled attempts (one row per cooldown window, not per request). Events: `auth.sign_in` / `_failed` / `_denied` / `throttled`, `auth.sign_out`, `auth.password_change`, `auth.password_reset_requested` / `_completed`, `auth.session_expired_revoked`, and `profile.update` (with `{before, after}` of `display_name`). The incidents panel filters on an action allowlist, so these rows don't appear there. Note: `audit_log_insert` is `with check (true)`, so the actor is **asserted by the app, not proven by the database** (F11). |
 | Never log | Passwords, tokens, cookies, `token_hash` and reset links, the `Authorization` header (it carries the basic-auth credential), raw auth form bodies, the email typed into a failed sign-in, and any key. **Traefik access logs** must drop or redact query strings on `/auth/*`, because they carry `token_hash`. **Framework error output** (Next error pages, server-action error digests, stack traces) must not echo auth inputs (F10). Supabase debug stays off. A unit test asserts that the audit payload builder drops these fields. |
 
@@ -136,13 +142,16 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
   - Values come from GitHub secrets the founder sets with `gh secret set`, which prompts for the value. Never from dispatch inputs.
   - It deletes then sets each key, pinned by app UUID.
   - It applies `::add-mask::`, prints only counts and value lengths, never uses `set -x`, and never prints a Coolify JSON body (HTTP code only).
-- **Config drift (F10, settle in PR 3 review).** A scheduled pass/fail check of the Supabase Auth settings would need a Supabase Management API token. Those tokens are account-wide today, and holding one in public CI may be a bigger risk than the drift it detects. The default is therefore a founder-run monthly checklist (the §3 settings plus the Appendix SQL). Switch to automation only if a narrowly scoped token exists.
+- **Config drift (F10; Fable ruling (a)).**
+  - **No Management-API drift check.** That token is account-wide and would sit in public CI.
+  - **Monthly founder checklist instead:** the §3 settings, Supabase-account 2-step login, and the Appendix SQL. Each run is kept as a dated evidence file under `docs/security/compliance/`.
+  - **PR 3 also adds a scheduled pass/fail check** using only the public `GET <SUPABASE_URL>/auth/v1/settings` with the publishable key. It asserts sign-up disabled, only the email provider on, and anonymous sign-ins off. PR 3 confirms the exact response shape.
 
 ### 5. Email (founder-side)
 
 **Sender: `support@inatechshell.ca`** (founder decision, overriding the `no-reply@` recommendation). The trade-offs, accepted:
 - That mailbox's password lives in Supabase → Authentication → SMTP. The founder types it there only; it never goes in chat, the repo or CI.
-- Anyone with Supabase dashboard access can use that mailbox to send mail.
+- **On Hostinger a mailbox password is normally the same for sending and reading (N6).** So the stored SMTP secret may be the key to the support inbox (customer mail), not just "can send". Anyone with Supabase dashboard access, or a leak of that setting, would get it. The founder confirms with Hostinger whether a send-only or app-specific credential exists. The founder may still accept this risk; the decision stands either way.
 - Replies to reset emails land in the support inbox, so FreeScout will ingest them.
 
 Hostinger settings: host `smtp.hostinger.com`, port 465 (SSL), user = the full mailbox address. The founder confirms SPF, DKIM and DMARC are in place.
@@ -165,21 +174,31 @@ URL config:
 | 8 | TOTP MFA (≤ 30 days after PR 7) | ~1 day | Security Lead, QA |
 | later | Remove the `off` value; decide on retiring basic auth | | |
 
-- **Order and gates:**
-  1. **Now:** turn sign-up off and check the Users list.
-  2. PR 2 applied.
-  3. **Appendix check passes** (the gate before the first invite).
+- **Order and gates (N4, N8):**
+  1. **Today:** turn sign-up off; check the Users list; turn on 2-step login on the Supabase account and the personal mailbox.
+  2. **Today:** run the Appendix as a **baseline**. It is read-only, and it answers a question that exists independently of this ADR: is any FreeScout customer-message table reachable with the public key? **If any (d) column shows true, treat it as a PIPEDA incident and stop.**
+  3. PR 2 applied; Appendix re-run (expected results below).
   4. PR 3, then PR 4, then deploy staging with `off`.
-  5. Founder invite.
+  5. Founder invite (Site URL = staging).
   6. Staging set to `enforce`.
-  7. QA e2e.
-  8. After ≥ 7 days clean, PR 7.
+  7. PR 5 and PR 6 merged and deployed to staging.
+  8. QA e2e and founder checks, including the reset email and profile.
+  9. **The 7-day clean clock starts only once steps 7–8 are done.** Then PR 7.
+  10. After PR 7 the Site URL, and so the invite template's link, points at **prod**.
+  11. PR 8 (MFA) within 30 days of PR 7.
 
   `web/` changes don't auto-deploy, so each deploy is an explicit, already-authorized redeploy.
-- **QA accounts (C6).** The founder creates them. They are **never members of the prod project**. Their passwords live only in GitHub secrets, and the accounts are disabled (`disabled_at`) when unused.
-- **CI verification workflows:**
+- **QA accounts (C6/F9).**
+  - The founder creates them by "Invite user" (or "Create user") in the Supabase dashboard, using a mailbox the founder controls.
+  - The founder then inserts a membership row for the **staging project only**, using the bootstrap template with role `owner` (the only role in v1). They are **never members of the prod project**.
+  - The founder stores each password in a GitHub secret by `gh secret set`, and only there.
+  - The account is disabled (`disabled_at`) when unused.
+- **CI verification workflows (F9 applied here):**
   - `verify-dashboard-settings-staging.yml` signs in with the staging QA account.
-  - `verify-dashboard-settings-prod.yml` **never holds a prod user password**. Under `enforce` it asserts: no credentials gives 401; basic auth alone gives a redirect to `/login` (this also detects `off` left on prod); `/api/*` gives 401.
+  - `verify-dashboard-settings-prod.yml` **never holds a prod user password**. Under `enforce` it asserts: no credentials gives 401; basic auth alone gives a redirect to `/login` (this detects `off` left on prod); `/api/*` gives 401.
+- **Review gates recorded for later PRs:**
+  - **PR 4 (N9):** `/auth/set-password` accepts only a session *just* created from an invite or recovery link. The app verifies this from the validated token's `amr` method and timestamp. Otherwise the page would bypass the current-password check. **PR 4 also** proves the two `X-Forwarded-For` facts in §3.
+  - **PR 7 (N10):** the prod verify workflow runs **on a schedule** after go-live, because a startup log line is not an alert. It fails loudly if `off` is left on.
 - **Rollback:** set `DASHBOARD_AUTH=off` and restart. Basic auth still covers everything, so this returns exactly today's posture. The tables are additive and can stay.
 - **Staging and prod: honest wording (C5).** For auth, **staging is inside prod's trust boundary**. They share one user pool, the founder's one password, one key and one SMTP config. The founder is a member of both projects. Membership stops a *staging-only* account from entering prod. It does not make staging a lower-trust zone, because compromising staging's auth means compromising the founder's account. This is accepted for a single-founder dashboard.
 - **Founder checks** (staging, then prod):
@@ -210,9 +229,9 @@ URL config:
 | CSRF / login CSRF / origin spoofing | Server Action origin check, mandatory allowlist, POST-only token use, `redirectTo` from a server constant |
 | Email link burned or leaked (scanner, Referer, logs, FreeScout) | GET does not consume; `no-referrer`; clean redirect; Traefik query strings redacted; personal recipient mailbox |
 | Session theft | HttpOnly cookies, rotation, 7-day max with server-side revoke, sign out everywhere |
-| Mailbox takeover → reset | 2-step login at Hostinger on the personal mailbox (now) |
+| Mailbox or Supabase-account takeover | 2-step login on the personal mailbox's provider and on the Supabase account (now) |
 | Secret leak in public CI | No `NEXT_PUBLIC_*`, secrets never dispatch inputs, masking, no prod user password in CI |
-| `off` left on prod | Startup log line; the prod verify workflow expects a redirect to `/login` |
+| `off` left on prod | Scheduled prod verify workflow expects a redirect to `/login` (N10); startup log line |
 | Founder locked out | `off` rollback behind basic auth; the founder resets through the Supabase dashboard |
 
 **Non-goals (v1):** public sign-up; social or SSO login; changing email in the app; an admin UI for invites or roles; per-user data scoping; machine API tokens; querying Postgres as `authenticated`; customer portal accounts.
@@ -234,7 +253,7 @@ URL config:
   - With the GUC unset, zero rows.
   - `anon`/`authenticated` are denied on the new tables.
   - **A claimless `authenticated` JWT reads and writes zero rows on every existing table, including `eval_gate_runs`.**
-  - No public-schema grant to `anon`/`authenticated` remains (reuse the Appendix query).
+  - No effective privilege for `anon`/`authenticated` remains on any `public` table, view or sequence not owned by `freescout_user`. The test reuses Appendix queries (a) and (b) verbatim (N2).
 - **E2E on staging (QA account):**
   - Unauthenticated: pages redirect to `/login`, and `/api/*` gives 401.
   - Login success, failure and throttle.
@@ -249,7 +268,7 @@ URL config:
 
 ### 9. Founder decisions (2026-12-06, direct)
 
-1. **MFA:** not in v1, added right after (PR 8). It becomes mandatory before a second user or before retiring opsadmin, whichever comes first, with a target of ≤ 30 days after prod go-live. The founder's login mailbox gets 2-step login at Hostinger **now**.
+1. **MFA:** not in v1, added right after (PR 8), **within 30 days of prod go-live** (hard deadline). It is also required before a second user or before retiring opsadmin, if either comes sooner. If the deadline is missed: a FOUNDER_QUEUE entry is filed and no second user is added. **Now:** turn on 2-step login on the founder's Supabase account and on whichever provider hosts the personal mailbox.
 2. **Reset-email sender:** `support@inatechshell.ca`, with the trade-offs in §5. The founder's *account* email, where links are received, is a personal mailbox, not `info@` or `support@`.
 3. **Session:** up to 7 days; sign out everywhere is always available; the server revokes the session at expiry.
 
@@ -265,46 +284,85 @@ URL config:
   - The Supabase direct path is protected only by the password and Supabase limits until MFA ships.
   - Staging shares prod's auth trust boundary.
   - In-memory throttle, so a single replica only.
-  - Supabase settings live outside the repo; drift is checked by a monthly checklist.
+  - Supabase settings live outside the repo. Drift is caught by a monthly founder checklist (dated evidence files) plus the public `/auth/v1/settings` scheduled check.
   - Supabase availability now gates the dashboard (`off` is the escape hatch).
   - Two locks add some friction until basic auth is retired.
 
-## Appendix: founder-run read-only check (gate before the first invite; also the monthly checklist)
+## Appendix: founder-run read-only check (baseline TODAY; gate before the first invite; monthly checklist)
 
-Run in the Supabase SQL Editor. It is SELECT-only on `pg_catalog`/`information_schema`. Expected results after PR 2:
-- (a) and (b) return no rows.
-- (c) lists only intended tables.
-- (d) shows no FreeScout table reachable by `anon`/`authenticated`; this matters for PIPEDA, because it holds customer messages.
-- (e) shows sign-ups are off by having no unexpected users.
+Run in the Supabase SQL Editor. All queries are SELECT-only; (j) reads `auth.users` as a count only. FreeScout's `conversations`/`threads` live in **`public`**, owned by `freescout_user`, so they are judged only by (d). Expected results after PR 2:
+
+| Query | Expected after PR 2 |
+|---|---|
+| (a), (b), (c) | **No rows** (FreeScout tables excluded; they are judged in (d)) |
+| (d) | **More than zero rows** (proves FreeScout tables were found), and **every privilege column false**. Any `true`: PIPEDA incident, stop, and fix it as `freescout_user` (FQ-34 path). This must also hold at the baseline TODAY. |
+| (e) | **Zero rows in `public`** |
+| (f) | **No rows** |
+| (g) | **No rows** |
+| (h) | Listed for information only: Supabase platform grants exist in `storage` |
+| (j) | Zero before the first invite |
 
 ```sql
--- (a) table/view/sequence privileges granted to anon, authenticated or PUBLIC in Data-API schemas
-select table_schema, table_name, grantee, string_agg(privilege_type, ',' order by privilege_type) as privs
-from information_schema.role_table_grants
-where grantee in ('anon','authenticated','PUBLIC')
-  and table_schema in ('public','graphql_public','storage')
-group by 1,2,3 order by 1,2,3;
-
--- (b) tables with RLS OFF in exposed schemas
-select n.nspname as schema, c.relname as table_name, pg_get_userbyid(c.relowner) as owner
+-- (a) effective table/view privileges for anon/authenticated in public (catches grants by ANY role), excluding FreeScout
+select n.nspname as schema, c.relname, c.relkind, pg_get_userbyid(c.relowner) as owner, r.role
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r','p') and n.nspname in ('public','storage') and not c.relrowsecurity
-order by 1,2;
+cross join (values ('anon'::name), ('authenticated'::name)) as r(role)
+where n.nspname = 'public' and c.relkind in ('r','p','v','m','f')
+  and pg_get_userbyid(c.relowner) <> 'freescout_user'
+  and has_table_privilege(r.role, c.oid, 'select,insert,update,delete,truncate,references,trigger')
+order by 1,2,5;
 
--- (c) policies that still name anon/authenticated/public
-select schemaname, tablename, policyname, roles, cmd
-from pg_policies
-where roles && array['anon','authenticated','public']::name[]
-order by 1,2,3;
+-- (b) effective sequence privileges for anon/authenticated in public, excluding FreeScout
+select n.nspname as schema, c.relname, pg_get_userbyid(c.relowner) as owner, r.role
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+cross join (values ('anon'::name), ('authenticated'::name)) as r(role)
+where n.nspname = 'public' and c.relkind = 'S'
+  and pg_get_userbyid(c.relowner) <> 'freescout_user'
+  and has_sequence_privilege(r.role, c.oid, 'usage,select,update')
+order by 1,2,4;
 
--- (d) FreeScout-owned tables (e.g. conversations, threads): schema, RLS state, and any anon/authenticated grant
+-- (c) tables with RLS OFF in public, excluding FreeScout (judged in (d))
+select c.relname as table_name, pg_get_userbyid(c.relowner) as owner
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r','p') and n.nspname = 'public' and not c.relrowsecurity
+  and pg_get_userbyid(c.relowner) <> 'freescout_user'
+order by 1;
+
+-- (d) FreeScout-owned tables: full privilege list per role (must return >0 rows, all false)
 select n.nspname as schema, c.relname as table_name, c.relrowsecurity as rls_on,
-       has_table_privilege('anon', c.oid, 'select') as anon_select,
-       has_table_privilege('authenticated', c.oid, 'select') as authenticated_select
+       has_table_privilege('anon', c.oid, 'select,insert,update,delete,truncate,references,trigger') as anon_any,
+       has_table_privilege('authenticated', c.oid, 'select,insert,update,delete,truncate,references,trigger') as authenticated_any
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind in ('r','p') and pg_get_userbyid(c.relowner) = 'freescout_user'
 order by 1,2;
 
--- (e) existing Auth users (expect none before the first invite)
+-- (e) policies that still name anon/authenticated/public, in public
+select tablename, policyname, roles, cmd
+from pg_policies
+where schemaname = 'public' and roles && array['anon','authenticated','public']::name[]
+order by 1,2;
+
+-- (f) default privileges that still grant anything to anon/authenticated (in public or globally)
+select pg_get_userbyid(d.defaclrole) as for_role, coalesce(n.nspname, '<all schemas>') as schema,
+       d.defaclobjtype, d.defaclacl::text
+from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
+where (n.nspname = 'public' or d.defaclnamespace = 0)
+  and (d.defaclacl::text like '%anon=%' or d.defaclacl::text like '%authenticated=%');
+
+-- (g) SECURITY DEFINER functions in public (EXECUTE flows through PUBLIC, so these must not exist)
+select p.proname, pg_get_userbyid(p.proowner) as owner
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'public' and p.prosecdef
+order by 1;
+
+-- (h) information only: storage schema grants (Supabase platform-managed)
+select c.relname, r.role
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+cross join (values ('anon'::name), ('authenticated'::name)) as r(role)
+where n.nspname = 'storage' and c.relkind in ('r','p','v')
+  and has_table_privilege(r.role, c.oid, 'select,insert,update,delete')
+order by 1,2;
+
+-- (j) existing Auth users (expect zero before the first invite)
 select count(*) as auth_users from auth.users;
 ```
