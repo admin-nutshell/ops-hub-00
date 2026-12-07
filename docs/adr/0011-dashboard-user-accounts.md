@@ -45,10 +45,11 @@
 - **Where sessions live:** that cookie (access + refresh token, chunked) in the browser, plus Supabase's own session and refresh-token records. We keep no session table.
 - **Route protection fails closed, at two layers:**
   - **`web/proxy.ts`** refreshes tokens. It redirects any non-public path to `/login?next=…` (API routes get a 401 instead).
-  - **`requireMember()`** runs again in the root layout, every route handler and the `writeQueries.ts` binding (proxy/middleware can be bypassed; the CVE-2025-29927 class).
+  - **`requireMember()`** runs again in the root layout of the protected route group, every route handler and the `writeQueries.ts` binding (proxy/middleware can be bypassed; the CVE-2025-29927 class).
+  - The public auth pages (below) live in a **separate route group with no membership gate**, because an invited user has no membership row until after setting a password.
   - Identity comes only from `supabase.auth.getUser()`, a server round-trip. Token age and `amr` are read only from the access token that `getUser()` just validated (F8).
   - Any error, missing config or outage means **deny**.
-- **Public auth pages** are `/login`, `/auth/confirm` and `/forgot-password`. They are served only when `DASHBOARD_PUBLIC_URL` is set for that app; it is set on staging in PR 3 and on prod only in PR 7, so prod shows no login pages before go-live (C6). They work under `DASHBOARD_AUTH=off`; the flag gates only the rest of the app.
+- **Public auth pages** are `/login`, `/auth/confirm`, `/auth/set-password` and `/forgot-password`. `/auth/set-password` accepts only a session just created from a verified invite or recovery link (the PR 4 N9 gate); everything else there is refused. They are served only when `DASHBOARD_PUBLIC_URL` is set for that app; it is set on staging in PR 3 and on prod only in PR 7, so prod shows no login pages before go-live (C6). They work under `DASHBOARD_AUTH=off`; the flag gates only the rest of the app.
 - **Mapping to pg/RLS (no privilege change):**
   - `ops_hub_app` is **unchanged**. No new role, no BYPASSRLS, the user JWT is never sent to Postgres, and no `service_role` at runtime.
   - After `getUser()`, the app sets one more transaction-local GUC, **`app.current_dashboard_user`**, next to the scope GUCs.
@@ -82,7 +83,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
   `service_role` is unaffected. Nothing in the repo uses `anon`/`authenticated` (verified: no `@supabase/*` client in `web/`, no Auth users).
 - **Limits of that cleanup (N3).** Three things the PR 2 revoke cannot do on its own:
   - **FreeScout tables are skipped.** The revoke runs as `postgres`, and `postgres` cannot GRANT or REVOKE on tables owned by `freescout_user`. This means all tables owned by `freescout_user` in `public`, including `conversations`, `threads` and `customers` (t21 migration L35–37). If the Appendix (d) shows a grant there, it must be removed *as `freescout_user`*, via the FQ-34 path.
-  - **Functions keep EXECUTE through `PUBLIC`.** So revoking EXECUTE from `anon`/`authenticated` is a no-op. That is acceptable only while no `SECURITY DEFINER` function exists in `public`. `main` has four helper functions, none of them SECURITY DEFINER. Appendix (g) checks this.
+  - **Functions keep EXECUTE through `PUBLIC`.** PostgreSQL's built-in defaults give `PUBLIC` EXECUTE on functions and USAGE on types; these are not stored in `pg_default_acl`. So revoking EXECUTE from `anon`/`authenticated` is a no-op. That is acceptable only while no `SECURITY DEFINER` function exists in `public`. `main` has four helper functions, none of them SECURITY DEFINER. Appendix (g) checks this.
   - **Default privileges need proof.** Appendix (f) proves no default grant to anon/authenticated remains.
   - **LiteLLM shares this database (found in the 2026-12-07 baseline).** There are 66 LiteLLM tables (`LiteLLM_*`, `_prisma_migrations`) in `public`. They are owned by `postgres`, have RLS off, and are not in `supabase/migrations`. Today anon and authenticated can touch none of them (Appendix (c2)).
     - PR 2's revoke must not break LiteLLM. LiteLLM connects as its own database role; PR 2 confirms which role.
@@ -118,7 +119,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 | Password policy | Supabase minimum length 14, plus an app-side 72-byte cap (the bcrypt limit). No composition rules. Turn on leaked-password protection if the plan offers it. |
 | Throttle (app path only) | Applies to sign-in, `/forgot-password` and the current-password re-check. There is a per-email cap with exponential backoff and a per-IP cap. The IP is the rightmost `X-Forwarded-For` entry, **only if PR 4 proves two facts**: (1) the app container is reachable only through Traefik (no published port); and (2) no CDN or other proxy sits in front of Traefik. If either can't be proven, the throttle falls back to one shared bucket plus the per-email cap. A missing header also goes into the shared bucket (fail closed). This is Fable's ruling (b). The throttle is in-memory for the single replica and must move to the DB before scaling out. Supabase's own limits are the control on the direct path (F7). |
 | Email verification | "Confirm email" on, and an invite counts as verification. Secure email change on. Changing email in the app is a non-goal for v1. |
-| Session lifetime | Founder decision: a **7-day** absolute max, measured from `amr`. JWT expiry is 1 h; refresh rotation and reuse detection are on. **At expiry the app revokes the session server-side** (`signOut`, scope local) as well as clearing the cookie. Without that, the refresh token stays valid at Supabase. If the plan offers Supabase time-box, enable it too. Residual risk: a refresh token stolen *before* expiry can be used directly against Supabase until revoked. "Sign out everywhere" is always available. |
+| Session lifetime | Founder decision: a **7-day** absolute max, measured from `amr`. JWT expiry is 1 h; refresh rotation and reuse detection are on. **At expiry the app revokes the session server-side** (`signOut`, scope local) as well as clearing the cookie. The app only runs when a request arrives, so it cannot revoke an *idle* session; an expiry mechanism that runs without user activity is also **required**. The mechanism is Supabase's session **time-box set to 7 days**, which is a **required setting** if the project's plan offers it. The repo cannot tell which plan the project is on, so the founder confirms it before PR 4. If the plan lacks time-box, use a scheduled job *inside the database* instead: `pg_cron`, running hourly as the database owner, deletes `auth.sessions` rows older than 7 days (their refresh tokens go with them). It is shipped as a reviewed migration; no key reaches the app or CI. PR 4 includes a test that a session with **no requests** past the max age can no longer be refreshed. On staging this runs with a shortened max age. Residual risk: a refresh token stolen *before* expiry can be used directly against Supabase until revoked. "Sign out everywhere" is always available. |
 | CSRF / origin | Server Actions' Origin/Host check, plus SameSite=Lax, plus `isTrustedOrigin` on route handlers, including login and sign-out. `DASHBOARD_ALLOWED_ORIGINS` is **mandatory under `enforce`**: there is no same-host fallback, and if it is unset everything is denied (C5). |
 | Email-link flow (C4) | **GET `/auth/confirm` never consumes the token.** It renders a "Continue" button. An origin-checked **POST** calls `verifyOtp` (types `invite`/`recovery` only), then redirects 303 to a clean URL (`/auth/set-password`, no query string). This stops link scanners and previews from burning the link, and stops login CSRF. Headers: `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. Proxy rule: a request carrying `token_hash` on any other path (for example the Site-URL root) is redirected to a clean `/login` without being logged. |
 | Email templates | Recovery: `{{ .RedirectTo }}?token_hash={{ .TokenHash }}&type=recovery`, where `RedirectTo` = `DASHBOARD_PUBLIC_URL` + `/auth/confirm`. Invite: `{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=invite`, because a dashboard invite carries no `redirectTo`. Supabase's Redirect URL list is **exactly** the staging and prod `/auth/confirm` URLs: no wildcards, no localhost, no previews. |
@@ -127,7 +128,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 | Forgot password | The page always replies "if that account exists, we sent a link". After a reset, other sessions are revoked and the membership check still applies. |
 | MFA | Founder decision: **not in v1, added right after** (PR 8, TOTP, enforced at `aal2`). **Hard deadline: within 30 days of prod go-live**, and in any case before a second user or before the opsadmin gate is retired, whichever comes first. **If the deadline is missed:** a FOUNDER_QUEUE entry is filed, and no second user is added until MFA ships (N5). Until then, the password plus Supabase's own limits are the only controls on the direct path; that is an accepted, time-boxed risk. Mailbox and Supabase-account 2-step login: see the "now" list above. |
 | Audit | One `audit_log` row per event: pinned `project_id`, `tenant_id` NULL. Actor is `user:<uuid>`, or `anonymous` for failed or throttled attempts (one row per cooldown window, not per request). Events: `auth.sign_in` / `_failed` / `_denied` / `throttled`, `auth.sign_out`, `auth.password_change`, `auth.password_reset_requested` / `_completed`, `auth.session_expired_revoked`, and `profile.update` (with `{before, after}` of `display_name`). The incidents panel filters on an action allowlist, so these rows don't appear there. Note: `audit_log_insert` is `with check (true)`, so the actor is **asserted by the app, not proven by the database** (F11). |
-| Never log | Passwords, tokens, cookies, `token_hash` and reset links, the `Authorization` header (it carries the basic-auth credential), raw auth form bodies, the email typed into a failed sign-in, and any key. **Traefik access logs** must drop or redact query strings on `/auth/*`, because they carry `token_hash`. **Framework error output** (Next error pages, server-action error digests, stack traces) must not echo auth inputs (F10). Supabase debug stays off. A unit test asserts that the audit payload builder drops these fields. |
+| Never log | Passwords, tokens, cookies, `token_hash` and reset links, the `Authorization` header (it carries the basic-auth credential), raw auth form bodies, the email typed into a failed sign-in, and any key. **Traefik access logs** must drop or redact query strings on **every path** of the dashboard hosts, including the root (`/?token_hash=…`) fallback, because any of them can receive a `token_hash` before the app redirects. **Framework error output** (Next error pages, server-action error digests, stack traces) must not echo auth inputs (F10). Supabase debug stays off. A unit test asserts that the audit payload builder drops these fields. |
 
 ### 4. Config and secrets
 
@@ -300,10 +301,11 @@ Run in the Supabase SQL Editor. **Run each query on its own (select only that qu
 |---|---|---|
 | (a), (b) | Rows expected: Supabase default grants. Known; fixed by PR 2. Save the output. | **No rows** (FreeScout tables excluded; judged in (d)) |
 | (c) | LiteLLM tables (names matching `LiteLLM_%` and `_prisma_migrations`) are a known, listed exception. **ANY other row: STOP.** | Same |
-| (c2) | **0 / 0**: anon and authenticated can touch none of the tables (c) lists | **0 / 0** |
+| (c2) | **0 / 0**: anon and authenticated can touch none of the tables (c) lists, at table *or* column level (re-run the corrected query before PR 2) | **0 / 0** |
 | (d) | **More than zero rows, all false.** Any `true` means a PIPEDA incident: **STOP**, and fix it as `freescout_user` (FQ-34 path). | Same: more than zero rows (proves the FreeScout tables were found), all false |
 | (e) | Rows expected: the 12 policies naming `authenticated`. Known; fixed by PR 2. Save the output. | **Zero rows in `public`** |
-| (f) | Rows expected: default grants. Known; fixed by PR 2. Save the output. | **No rows where `for_role` is anything other than `supabase_admin`.** `supabase_admin` rows are platform-owned and we cannot change them, so record them. Any real object they produce is caught by (a)/(b). |
+| (f) | Rows expected: default grants. Known; fixed by PR 2. Save the output. | **No rows where `for_role` is anything other than `supabase_admin`.** This also covers `PUBLIC` entries (empty grantee) and global entries; PR 2 revokes global defaults too, not only the per-schema ones, because PostgreSQL applies them separately. `supabase_admin` rows are platform-owned and we cannot change them, so record them. Any real object they produce is caught by (a)/(b). |
+| (f2) | Not yet run | **No rows** (anon/authenticated inherit from no other role) |
 | (g) | **No rows** | **No rows** |
 | (h) | Information only: Supabase platform grants exist in `storage` | Information only |
 | (j) | **Exactly 1**: the founder-created `support@` account, which has no membership | Exactly the accounts the founder created (that one, plus the founder login and QA accounts if separate). Any other number: **STOP**. |
@@ -337,8 +339,10 @@ order by 1;
 
 -- (c2) of the RLS-off tables in (c), how many can anon / authenticated touch (expect 0 / 0)
 select count(*) as rls_off_tables,
-       count(*) filter (where has_table_privilege('anon', c.oid, 'select,insert,update,delete')) as anon_can_touch,
-       count(*) filter (where has_table_privilege('authenticated', c.oid, 'select,insert,update,delete')) as authenticated_can_touch
+       count(*) filter (where has_table_privilege('anon', c.oid, 'select,insert,update,delete')
+                        or has_any_column_privilege('anon', c.oid, 'select,insert,update,references')) as anon_can_touch,
+       count(*) filter (where has_table_privilege('authenticated', c.oid, 'select,insert,update,delete')
+                        or has_any_column_privilege('authenticated', c.oid, 'select,insert,update,references')) as authenticated_can_touch
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind in ('r','p') and n.nspname = 'public' and not c.relrowsecurity
   and pg_get_userbyid(c.relowner) <> 'freescout_user';
@@ -359,13 +363,19 @@ from pg_policies
 where schemaname = 'public' and roles && array['anon','authenticated','public']::name[]
 order by 1,2;
 
--- (f) default privileges that still grant anything to anon/authenticated (in public or globally)
+-- (f) default privileges that still grant anything to anon, authenticated or PUBLIC (empty grantee), in public or globally
 select pg_get_userbyid(d.defaclrole) as for_role, coalesce(n.nspname, '<all schemas>') as schema,
        d.defaclobjtype, d.defaclacl::text
 from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
 where (n.nspname = 'public' or d.defaclnamespace = 0)
-  and d.defaclacl::text ~ '[{,](anon|authenticated)='
+  and d.defaclacl::text ~ '[{,](anon|authenticated)?='
 order by 1,2,3;
+
+-- (f2) roles that anon/authenticated inherit privileges from (expect no rows)
+select r.rolname as member, g.rolname as inherits_from
+from pg_auth_members m join pg_roles r on r.oid = m.member join pg_roles g on g.oid = m.roleid
+where r.rolname in ('anon','authenticated')
+order by 1,2;
 
 -- (g) SECURITY DEFINER functions in public (EXECUTE flows through PUBLIC, so these must not exist)
 select p.proname, pg_get_userbyid(p.proowner) as owner
@@ -391,7 +401,7 @@ The founder ran these in the Supabase SQL Editor. Only counts and table names we
 
 - **Supabase settings:** sign-up was switched **off** by the founder on 2026-12-07, and 2-step login on the founder's Supabase account was set up the same day.
 - **(c):** 66 tables with RLS off, all owned by `postgres`, all LiteLLM (`LiteLLM_*` plus `_prisma_migrations`). This is the listed exception above; no other rows.
-- **(c2):** 66 / 0 / 0. Anon and authenticated can touch none of them, so they are not reachable today.
+- **(c2):** 66 / 0 / 0, for **table-level privileges only**. That run used the earlier query without the column-level check. The founder re-runs the corrected (c2) before PR 2 starts, and the result is recorded here afterwards.
 - **(d):** 24 `freescout_user`-owned tables. Every `anon_any` and `authenticated_any` is false, and `rls_on` is false on all of them. The customer tables are protected only by having no grants (a locked door with no row policies). PR 2 must not regress this, and its test asserts it.
 - **(g):** no rows. There are no SECURITY DEFINER functions in `public`.
 - **(j):** 1 user: `support@inatechshell.ca`. The founder created it on 2026-12-04 and confirmed this. It has never signed in and has no membership.
