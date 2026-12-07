@@ -12,8 +12,11 @@ name: Apply FQ-59 Basic Auth to Ops Dashboard staging + verify (401/200)
 # Traefik-compatible) -- read from repo secrets, never regenerated, never
 # printed. Two secrets are required (set via `gh secret set`, never pasted
 # in a PR or in chat):
-#   DASHBOARD_BASIC_AUTH_USERHASH -- the label value, escaped for a raw
-#     Traefik docker-compose label ($ -> $$), e.g. opsadmin:$$apr1$$...
+#   DASHBOARD_BASIC_AUTH_USERHASH -- the label value in SINGLE-dollar form,
+#     opsadmin:$apr1$salt$digest. NOT the $-doubled ($$) docker-compose form:
+#     the Coolify custom_labels PATCH path does not un-escape it, so the
+#     doubled form returns 401 even with the right password (see DECISIONS.md
+#     2026-07-06 T-68). The pre-check step below enforces this.
 #   DASHBOARD_BASIC_AUTH_PASSWORD -- the plaintext password, used ONLY for
 #     this workflow's own verification curl (-u opsadmin:$PASSWORD);
 #     GitHub auto-masks it in logs.
@@ -71,13 +74,15 @@ jobs:
         run: |
           # Fails BEFORE any change to the live dashboard if the two secrets do not
           # match each other, so a bad paste cannot lock everyone out. Prints only
-          # non-secret facts (lengths, counts, the username) -- never a value.
-          RAW="${USERHASH//\$\$/\$}"
-          USER_PART="${RAW%%:*}"
-          HASH="${RAW#*:}"
+          # non-secret facts (lengths, counts) -- never a value, never a username
+          # taken from the secret.
+          #
+          # USERHASH must be the SINGLE-dollar form, opsadmin:$apr1$salt$digest
+          # (3 dollar signs). The Coolify custom_labels PATCH path does NOT un-escape
+          # docker-compose "$$": the doubled form gives a 401 even with the right
+          # password (DECISIONS.md 2026-07-06 T-68, FOUNDER_QUEUE.md FQ-59).
           DOLLARS=$(printf '%s' "$USERHASH" | tr -cd '$' | wc -c)
-          echo "username in hash: $USER_PART"
-          echo "userhash length: ${#USERHASH} (expect ~49), dollar signs: $DOLLARS (expect 6, written as \$\$apr1\$\$salt\$\$hash)"
+          echo "userhash length: ${#USERHASH} (expect ~46), dollar signs: $DOLLARS (expect 3)"
           echo "password length: ${#DASH_PASSWORD}"
           if [[ "$DASH_PASSWORD" =~ [[:space:]] ]]; then
             echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD contains a space or line break. Re-paste it with nothing before or after."
@@ -87,14 +92,15 @@ jobs:
             echo "::error::DASHBOARD_BASIC_AUTH_USERHASH contains a space or line break. Re-paste it as one single line."
             exit 1
           fi
-          if [ "$DOLLARS" != "6" ]; then
-            echo "::error::DASHBOARD_BASIC_AUTH_USERHASH must have every dollar sign doubled (6 in total, found $DOLLARS). Re-paste the generated userhash exactly."
+          if [ "$DOLLARS" != "3" ]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_USERHASH must contain exactly 3 dollar signs, in the form opsadmin:\$apr1\$salt\$digest (found $DOLLARS). Do NOT double them: the doubled form fails through this API path."
             exit 1
           fi
-          case "$HASH" in
-            '$apr1$'*) ;;
-            *) echo "::error::DASHBOARD_BASIC_AUTH_USERHASH is not in the expected opsadmin:\$\$apr1\$\$... form."; exit 1 ;;
+          case "$USERHASH" in
+            'opsadmin:$apr1$'*) ;;
+            *) echo "::error::DASHBOARD_BASIC_AUTH_USERHASH must start with the literal opsadmin:\$apr1\$ ."; exit 1 ;;
           esac
+          HASH="${USERHASH#opsadmin:}"
           SALT=$(printf '%s' "$HASH" | cut -d'$' -f3)
           CALC=$(printf '%s' "$DASH_PASSWORD" | openssl passwd -apr1 -salt "$SALT" -stdin)
           if [ "$CALC" != "$HASH" ]; then
