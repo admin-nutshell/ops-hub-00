@@ -140,6 +140,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 | `DASHBOARD_PUBLIC_URL` | The per-environment base URL used for `redirectTo`, and the switch that turns on the auth pages (staging in PR 3, prod in PR 7). |
 | `DASHBOARD_ALLOWED_ORIGINS` | Mandatory under `enforce`. |
 | `DASHBOARD_SESSION_MAX_AGE_HOURS` | Default 168. |
+| `DASHBOARD_TRUST_XFF` | Added in PR 4a. Unset by default, which means the throttle uses one shared bucket. Set it to exactly `rightmost` only after the two §3 throttle facts are proven and recorded (see "PR 4 notes"). |
 
 - **Not needed: the service_role/secret key or the JWT secret.**
 - **Provisioning workflow** (PR 3):

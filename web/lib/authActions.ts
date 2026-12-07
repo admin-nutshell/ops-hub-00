@@ -94,7 +94,11 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
     member = (await checkMembershipAndEnsureProfile(authPool(), { projectId: cfg.projectId, userId }))
       .member;
   } catch {
-    member = false;
+    // The check itself failed (e.g. database down): deny, revoke the new
+    // session, and record it as an error, NOT as "not a member".
+    await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
+    await auditAuth(cfg, "auth.sign_in_denied", userId, { reason: "membership_check_error" });
+    return { error: UNAVAILABLE };
   }
   if (!member) {
     // Authenticated is not authorized: revoke the session we just created.
