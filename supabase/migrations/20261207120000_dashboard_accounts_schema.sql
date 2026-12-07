@@ -27,9 +27,11 @@
 --   RLS on + no policy = deny everything. The companion file then grants
 --   exactly what ADR-0011 §2 allows and adds the policies.
 --
--- IDEMPOTENT / RE-RUNNABLE: `create or replace function`, `create table if not
--- exists`, `create index if not exists`, `drop trigger if exists` before
--- `create trigger`; ENABLE RLS and REVOKE are naturally idempotent.
+-- RE-RUN: statements are safe to repeat (`create or replace function`,
+-- `create table if not exists`, `create index if not exists`, `drop trigger
+-- if exists` first), BUT this file revokes every grant on the new tables, so
+-- if this file is ever re-run, re-run the companion RLS file IMMEDIATELY after
+-- (otherwise ops_hub_app loses its grants on profiles/dashboard_members).
 -- TRANSACTION-SAFE: the whole file is one transaction; any error rolls it all
 -- back, so there is no half-applied state.
 --

@@ -7,8 +7,10 @@
 --   result. Running the whole file at once shows only the last result.
 --
 -- WHEN:
---   * BEFORE applying PR 2: run (a), (b), (e), (f) and save the output (the
---     ADR baseline deliberately left these for PR 2). Re-run (c2) and (d).
+--   * BEFORE applying PR 2: run the three pre-checks (pre-1), (pre-2),
+--     (pre-3) right after the Appendix block; any unexpected result = STOP. Then run
+--     (a), (b), (e), (f) and save the output (the ADR baseline deliberately
+--     left these for PR 2). Re-run (c2) and (d).
 --   * AFTER applying both migration files: run every query and compare with
 --     the "Expected after PR 2" column of the ADR-0011 Appendix table:
 --       (a), (b)  no rows
@@ -113,7 +115,34 @@ select count(*) as auth_users from auth.users;
 -- <<< END ADR-0011 APPENDIX (verbatim) <<<
 
 -- ===========================================================================
--- PR 2-specific checks (read-only)
+-- PR 2 PRE-CHECKS: run BEFORE applying (read-only). Any unexpected result = STOP.
+-- ===========================================================================
+
+-- (pre-1) owner inventory of public tables/views/sequences. Expected owners:
+-- ONLY postgres and freescout_user. Any other owner = STOP (the revoke loop
+-- would skip those objects).
+select pg_get_userbyid(c.relowner) as owner, c.relkind, count(*)
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'public' and c.relkind in ('r','p','v','m','f','S')
+group by 1, 2 order by 1, 2;
+
+-- (pre-2) name collision: both values must be NULL (the new tables must not
+-- already exist in some other shape; `create table if not exists` would skip them).
+select to_regclass('public.profiles') as profiles, to_regclass('public.dashboard_members') as dashboard_members;
+
+-- (pre-3) the policies naming authenticated: expect EXACTLY these 12 rows, and
+-- roles = {ops_hub_app,authenticated} on every row (ALTER POLICY ... TO replaces
+-- the whole role list, so any other role there would be dropped):
+--   agent_cost_events_select, amr_select, audit_log_select, eval_gate_runs_select,
+--   feature_flags_select, kb_articles_select, products_select, projects_select,
+--   tenants_select, tickets_insert, tickets_select, tickets_update
+select tablename, policyname, roles, cmd
+from pg_policies
+where schemaname = 'public' and roles && array['anon','authenticated','public']::name[]
+order by 2;
+
+-- ===========================================================================
+-- PR 2-specific checks: run AFTER applying (read-only)
 -- ===========================================================================
 
 -- (pr2-1) new tables exist with RLS on (expect 2 rows, rls_on = true)

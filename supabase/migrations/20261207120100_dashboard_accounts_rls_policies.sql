@@ -15,11 +15,13 @@
 --      anon / authenticated / PUBLIC), for role postgres        (ADR-0011 §2, Appendix (f))
 --   5. In-transaction self-check: any failure rolls EVERYTHING back
 --
--- IDEMPOTENT / RE-RUNNABLE: GRANT/REVOKE and ALTER DEFAULT PRIVILEGES are
--- naturally idempotent; ALTER POLICY ... TO is idempotent; new policies use
--- `drop policy if exists` before `create policy`.
--- TRANSACTION-SAFE: one transaction. If the self-check in section 5 fails, the
--- whole file is rolled back and nothing has changed.
+-- RE-RUN: every statement here is safe to repeat (GRANT/REVOKE, ALTER DEFAULT
+-- PRIVILEGES, ALTER POLICY ... TO; new policies use `drop policy if exists`
+-- first). NOTE: re-running the SCHEMA file re-revokes all grants on the new
+-- tables, so if file 1 is ever re-run, re-run THIS file immediately after.
+-- TRANSACTION-SAFE: one transaction. If the self-check in section 5 fails, or
+-- a lock cannot be taken within lock_timeout (5s), the whole file is rolled
+-- back and nothing has changed; just retry in a quieter moment.
 --
 -- ROLE-AGNOSTIC WITH RESPECT TO LITELLM: nothing here grants to, revokes from,
 -- or alters any LiteLLM role (repo records: litellm_db_user on staging,
@@ -34,6 +36,11 @@
 -- judged only by Appendix (d), which must stay "more than zero rows, all false").
 
 begin;
+
+-- ALTER POLICY / REVOKE take ACCESS EXCLUSIVE-class locks on live tables. Do
+-- not queue behind a long-running query (and block everyone behind us): give
+-- up after 5s; the transaction then rolls back cleanly and can be retried.
+set local lock_timeout = '5s';
 
 -- ===========================================================================
 -- 1. New tables: grants (ops_hub_app only) + RLS policies
@@ -119,9 +126,9 @@ alter policy products_select          on public.products            to ops_hub_a
 -- `postgres` holds nothing on freescout_user's tables/sequences — one such
 -- object would abort the whole transaction. Same meaning, explicit filter:
 --   * objects owned by freescout_user are excluded (judged by Appendix (d));
---   * objects owned by a role the current user is not a member of are skipped
---     with a NOTICE (cannot be revoked as postgres; Appendix (a)/(b) would show
---     any grant left on them);
+--   * objects owned by a role whose privileges the current user does not have
+--     (pg_has_role ... 'USAGE') are skipped with a NOTICE (cannot be revoked
+--     as postgres; Appendix (a)/(b) would show any grant left on them);
 --   * extension member objects are excluded (platform-managed).
 -- Object kinds match Appendix (a) (r,p,v,m,f) and (b) (S).
 do $$
@@ -130,7 +137,7 @@ declare
 begin
   for obj in
     select c.oid, c.relkind, n.nspname, c.relname, pg_get_userbyid(c.relowner) as owner_name,
-           pg_has_role(current_user, c.relowner, 'MEMBER') as can_revoke
+           pg_has_role(current_user, c.relowner, 'USAGE') as can_revoke
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'public'
@@ -166,7 +173,7 @@ declare
 begin
   for fn in
     select p.oid::regprocedure as sig, pg_get_userbyid(p.proowner) as owner_name,
-           pg_has_role(current_user, p.proowner, 'MEMBER') as can_revoke
+           pg_has_role(current_user, p.proowner, 'USAGE') as can_revoke
     from pg_proc p
     join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'public'
@@ -270,16 +277,21 @@ begin
     raise exception 'ADR-0011 self-check: anon/authenticated still hold a privilege on a new table. Rolled back.';
   end if;
 
-  -- (a)/(b) restricted to objects this session can revoke on (owner is a role
-  -- current_user belongs to). Anything else is reported by the NOTICEs above
-  -- and by running Appendix (a)/(b) after apply.
+  -- (a)/(b) restricted to objects this session can revoke on (owner's privileges
+  -- usable by current_user; extension members excluded, as in the loop).
+  -- Anything else is reported by the NOTICEs above (the SQL Editor may not
+  -- show NOTICEs) and by running Appendix (a)/(b) after apply.
   select count(*) into n
   from pg_class c
   join pg_namespace ns on ns.oid = c.relnamespace
   cross join (values ('anon'::name), ('authenticated'::name)) as r(role)
   where ns.nspname = 'public'
     and pg_get_userbyid(c.relowner) <> 'freescout_user'
-    and pg_has_role(current_user, c.relowner, 'MEMBER')
+    and pg_has_role(current_user, c.relowner, 'USAGE')
+    and not exists (
+      select 1 from pg_depend d
+      where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'e'
+    )
     and (
       (c.relkind in ('r', 'p', 'v', 'm', 'f')
         and (has_table_privilege(r.role, c.oid, 'select,insert,update,delete,truncate,references,trigger')
