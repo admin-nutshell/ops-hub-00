@@ -401,7 +401,8 @@ The founder ran these in the Supabase SQL Editor. Only counts and table names we
 
 - **Supabase settings:** sign-up was switched **off** by the founder on 2026-12-07, and 2-step login on the founder's Supabase account was set up the same day.
 - **(c):** 66 tables with RLS off, all owned by `postgres`, all LiteLLM (`LiteLLM_*` plus `_prisma_migrations`). This is the listed exception above; no other rows.
-- **(c2):** 66 / 0 / 0, for **table-level privileges only**. That run used the earlier query without the column-level check. The founder re-runs the corrected (c2) before PR 2 starts, and the result is recorded here afterwards.
+- **(c2):** 66 / 0 / 0, for **table-level privileges only**. That run used the earlier query without the column-level check.
+  - **Corrected (c2), re-run by the founder on 2026-12-07: 66 / 0 / 0, at table AND column level.** anon and authenticated can touch none of the 66 RLS-off tables. This clears the "re-run before PR 2" condition.
 - **(d):** 24 `freescout_user`-owned tables. Every `anon_any` and `authenticated_any` is false, and `rls_on` is false on all of them. The customer tables are protected only by having no grants (a locked door with no row policies). PR 2 must not regress this, and its test asserts it.
 - **(g):** no rows. There are no SECURITY DEFINER functions in `public`.
 - **(j):** 1 user: `support@inatechshell.ca`. The founder created it on 2026-12-04 and confirmed this. It has never signed in and has no membership.
