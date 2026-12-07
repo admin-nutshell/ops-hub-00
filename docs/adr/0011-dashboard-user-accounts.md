@@ -35,7 +35,7 @@
   - The browser never talks to PostgREST.
 - **Where sessions live:** the `sb-<ref>-auth-token` cookie in the browser (access + refresh token, chunked). Supabase holds the session and refresh-token records. We keep no session table.
 - **Route protection fails closed, at two layers:**
-  - **`web/proxy.ts`** refreshes tokens. It redirects any non-public path to `/login?next=…`; API routes get a 401 JSON response instead. Public paths are only `/login`, `/forgot-password`, `/auth/confirm` and static assets.
+  - **`web/proxy.ts`** refreshes tokens. It redirects any non-public path to `/login?next=…`; API routes get a 401 JSON response instead. Public paths are only `/login`, `/forgot-password`, `/auth/confirm` and static assets. Those public auth pages work whenever Supabase config is present, even under `DASHBOARD_AUTH=off`; the flag gates only the rest of the app.
   - **`requireMember()`** runs again in the root layout, in every route handler, and inside the `writeQueries.ts` binding, because proxy/middleware can be bypassed (the CVE-2025-29927 class).
   - Identity always comes from `supabase.auth.getUser()`, a server round-trip. The contents of `getSession()` or the cookie are never trusted.
   - Any error, missing config, or Supabase outage means **deny** (pages show a 503 or the login page; nothing is shown unauthenticated).
@@ -80,16 +80,16 @@ fn current_dashboard_user_id() -> nullif(current_setting('app.current_user', tru
 | Sign-up | **Turned off** in Supabase Auth ("Allow new users to sign up" off; project-wide, and no other app in this project uses Auth sign-up). Before go-live, the founder checks the Users list for unexpected accounts. Even a stray account gets no membership row, so it is refused (403). |
 | First account | The founder sets up SMTP, then uses **Invite user** in the Supabase dashboard. The founder sets the password from the emailed link, and no one else ever sees it. Fallback: "Create user" with auto-confirm, password typed only in the Supabase dashboard. Then run the bootstrap SQL. No secret goes into chat, the repo, CI inputs or logs. |
 | Password policy | Supabase minimum length **14**; the app also rejects more than 72 bytes (the bcrypt limit). No composition rules (NIST 800-63B). Turn on leaked-password protection *if the plan offers it*. |
-| Rate limit / lockout | Sign-in runs on our server, so Supabase's per-IP limits see only **our** IP. So the app adds a throttle keyed on (client IP from the Traefik `X-Forwarded-For`, email): 5 failures per 15 min gives a 15-min cooldown. It is in-memory for the single replica, and must move to the DB before scaling out. Supabase's own limits stay on as a backstop. Basic auth already blocks anonymous internet access. |
+| Rate limit / lockout | Sign-in runs on our server, so Supabase's per-IP limits see only **our** IP. So the app adds a throttle keyed on (client IP, email). The client IP is the **rightmost** `X-Forwarded-For` entry (the one Traefik appended); the leftmost entry is client-controlled and could be rotated to dodge the throttle. The throttle allows 5 failures per 15 min gives a 15-min cooldown. It is in-memory for the single replica, and must move to the DB before scaling out. Supabase's own limits stay on as a backstop. Basic auth already blocks anonymous internet access. |
 | Email verification | "Confirm email" on. An invite counts as verification. "Secure email change" (confirm on both addresses) on. Changing email in the app is out of scope for v1. |
 | Session lifetime | Keep the JWT expiry at 1 h, with refresh-token rotation and reuse detection on (the defaults). The app enforces an **absolute max age** of 7 days (see Q3) from the JWT `amr` sign-in timestamp. Supabase "time-box"/"inactivity timeout" may be paid-plan only: verify, and use them too if available. |
 | CSRF | Server Actions' built-in Origin/Host check, plus SameSite=Lax, plus the existing `isTrustedOrigin` on route handlers. The same applies to login and sign-out (this also covers login CSRF). `DASHBOARD_ALLOWED_ORIGINS` is set explicitly per environment. |
 | Open redirect | `next`/`redirectTo` must be a relative path: starts with `/`, not `//` or `/\`, and contains no scheme. Otherwise the user goes to `/`. |
 | Change password | Requires the **current password**, re-verified server-side with a non-persisting `signInWithPassword` before `updateUser({ password })`. After the change, `signOut({ scope: 'others' })` signs out every other session. |
-| Reset flow | `/forgot-password` always replies "if that account exists, we sent a link" (no account enumeration). The email template links to `{{ .RedirectTo }}`, which goes to `/auth/confirm?token_hash=…&type=recovery`, which calls `verifyOtp`, which shows the set-password form. The link is single-use with ≤ 1 h expiry. Other sessions are revoked afterwards, and the membership check still applies. |
+| Reset / invite flow | `/forgot-password` always replies "if that account exists, we sent a link" (no account enumeration). The Reset template links to `{{ .RedirectTo }}`. The Invite template links to `{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=invite`, because a dashboard invite carries no `redirectTo`. `/auth/confirm` accepts only `type=recovery` and `type=invite`. It calls `verifyOtp` and then shows the same set-password form. The link is single-use with ≤ 1 h expiry. Other sessions are revoked afterwards, and the membership check still applies. |
 | MFA | **Not in v1** (see Q1), because the basic-auth password acts as a second factor for now. TOTP MFA (free in Supabase), enforced at `aal2`, is a **hard precondition for retiring basic auth**. |
 | Sign-out | "Sign out" (this device) and "Sign out everywhere" (`scope: 'global'`). |
-| Audit | Each event is one `audit_log` row: `project_id` = pinned project, `tenant_id` NULL, `actor = 'user:<uuid>'`. Actions: `auth.sign_in`, `auth.sign_in_failed`, `auth.sign_in_denied` (no membership), `auth.throttled`, `auth.sign_out`, `auth.password_change`, `auth.password_reset_requested`, `auth.password_reset_completed`, and `profile.update` with `{before, after}` of `display_name` only. These rows do not show in the incidents panel, which filters on an action allowlist. Existing settings writes switch their actor from `"dashboard"` to the user (PR 6). |
+| Audit | Each event is one `audit_log` row: `project_id` = pinned project, `tenant_id` NULL, `actor = 'user:<uuid>'`, or `'anonymous'` for failed or throttled attempts, which have no uuid. Throttled attempts write one row per cooldown window, not one per request, so unauthenticated traffic cannot flood the table. Actions: `auth.sign_in`, `auth.sign_in_failed`, `auth.sign_in_denied` (no membership), `auth.throttled`, `auth.sign_out`, `auth.password_change`, `auth.password_reset_requested`, `auth.password_reset_completed`, and `profile.update` with `{before, after}` of `display_name` only. These rows do not show in the incidents panel, which filters on an action allowlist. Existing settings writes switch their actor from `"dashboard"` to the user (PR 6). |
 | Never log | Passwords (current or new), access/refresh tokens, cookies, `token_hash`/reset links, the `Authorization` header (it carries the basic-auth credential), raw auth form bodies, the email typed into a *failed* sign-in, and any key. Supabase client debug logging stays off. A unit test asserts that audit payload builders drop these fields. |
 
 ### 4. Config and secrets
@@ -112,7 +112,7 @@ fn current_dashboard_user_id() -> nullif(current_setting('app.current_user', tru
 ### 5. Email (founder-side)
 
 Supabase Auth needs custom SMTP for invites and resets. The Hostinger settings are host `smtp.hostinger.com`, port 465 (SSL), user = full mailbox address, password = that mailbox's password, **typed only into Supabase → Authentication → SMTP**. Recommended: a dedicated `no-reply@` mailbox (see Q2). The founder also confirms Hostinger's SPF, DKIM and DMARC DNS records are in place, then sends a test invite. In Supabase URL config:
-- Site URL = the prod dashboard URL.
+- Site URL = the **staging** dashboard URL during the staging phase; PR 7 switches it to prod. The invite link is built from the Site URL. The user pool is shared, so one invite serves both environments.
 - Redirect URLs = `https://<staging-fqdn>/auth/confirm` and `https://<prod-fqdn>/auth/confirm`. Staging is already on TLS (`ops-dashboard-staging.inatechshell.ca`).
 
 ### 6. Rollout: small PRs in order
@@ -121,11 +121,11 @@ Supabase Auth needs custom SMTP for invites and resets. The Hostinger settings a
 |---|---|---|---|
 | 1 | This ADR (docs only) | done | Security Lead, Tech Lead |
 | 2 | Migration pair + RLS tests + bootstrap template | ~½ day | Security Lead. Founder applies. |
-| 3 | Provisioning workflow (sets keys + `DASHBOARD_AUTH=off` on staging, no redeploy) | ~½ day | Security Lead, Production Manager |
+| 3 | Provisioning workflow. Sets the keys, and sets `DASHBOARD_AUTH=off` on **both** apps up front, with no redeploy. Otherwise any prod redeploy after PR 4 would ship an image that enforces auth with no config and returns 503 everywhere. | ~½ day | Security Lead, Production Manager |
 | 4 | Auth core: `@supabase/ssr`, `proxy.ts`, `requireMember()`, login/sign-out/`/auth/confirm`, throttle, audit. Pure logic goes in `src/http/` with vitest. | ~2 days | Security Lead, QA |
 | 5 | Profile page: display name, email and last sign-in (read-only), change password, sign out / sign out everywhere, forgot/reset | ~1–1.5 days | Security Lead, QA |
 | 6 | Existing write routes record the user as audit actor | ~½ day | Security Lead, QA |
-| 7 | Prod: env + bootstrap row + redeploy + verify | ~½ day | Production Manager. Founder authorizes the prod change. |
+| 7 | Prod: env + bootstrap row + switch Site URL to prod + redeploy + verify | ~½ day | Production Manager. Founder authorizes the prod change. |
 | later | TOTP MFA; then remove the `off` value (auth unconditional); then decide on basic-auth retirement | | |
 
 - **Staging first.** The DB is shared, so staging-first works through the per-app flag:
@@ -143,6 +143,7 @@ Supabase Auth needs custom SMTP for invites and resets. The Hostinger settings a
   - Change password works and the old password fails.
   - The reset email arrives from the company domain and its link works once.
   - "Sign out everywhere" logs out a second browser.
+  - Email links opened in a fresh browser show the opsadmin prompt first, so keep that password at hand.
 
 **Basic-auth retirement.** Not in this plan. It could be retired only when *all* of these hold:
 - TOTP MFA is enforced for every member.
@@ -216,3 +217,4 @@ The natural trigger is adding a second person, because sharing `opsadmin` with t
   - The in-memory throttle limits us to a single replica.
   - The shared-project Auth config couples staging and prod: one SMTP, one Site URL.
   - Two locks (basic auth + login) mean slightly more friction until basic auth is retired.
+  - Supabase Auth availability now gates dashboard availability. `DASHBOARD_AUTH=off` is the escape hatch.
