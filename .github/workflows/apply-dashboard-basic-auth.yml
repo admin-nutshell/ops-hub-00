@@ -87,6 +87,14 @@ jobs:
             echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD is shorter than 16 characters. Use a longer generated password."
             exit 1
           fi
+          # openssl's apr1 only uses the first 256 BYTES of a password, so a longer one
+          # could pass the match below without being fully verified. Count bytes
+          # (not characters) so multibyte characters cannot slip past; print no number.
+          PW_BYTES=$(printf '%s' "$DASH_PASSWORD" | LC_ALL=C wc -c)
+          if [ "$PW_BYTES" -gt 256 ]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD is longer than 256 bytes. Use a shorter generated password."
+            exit 1
+          fi
           if [[ "$DASH_PASSWORD" =~ [[:space:]] ]]; then
             echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD contains a space or line break. Re-paste it with nothing before or after."
             exit 1
