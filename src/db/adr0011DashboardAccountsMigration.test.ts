@@ -80,11 +80,14 @@ const C1_POLICIES: ReadonlyArray<[policy: string, table: string]> = [
 ];
 
 describe("ADR-0011 PR 2 migration files", () => {
-  it("sort after every earlier migration (apply order)", () => {
+  it("are adjacent (schema first) and sort after the last pre-ADR-0011 migration", () => {
     const files = readdirSync(MIGRATIONS_DIR)
       .filter((f) => f.endsWith(".sql"))
       .sort();
-    expect(files.slice(-2)).toEqual([SCHEMA_FILE, RLS_FILE]);
+    const i = files.indexOf(SCHEMA_FILE);
+    expect(i).toBeGreaterThanOrEqual(0);
+    expect(files[i + 1]).toBe(RLS_FILE);
+    expect(SCHEMA_FILE > "20260718170100_s3_agent_routing_rls_policies.sql").toBe(true);
   });
 
   it("each file is one explicit transaction (begin ... commit)", () => {
