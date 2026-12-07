@@ -208,6 +208,12 @@ jobs:
               "$COOLIFY_BASE/applications/$uuid/envs")
             [ "$http" = "200" ] || { echo "::error::cannot read envs before setting $key (HTTP $http)"; return 1; }
             jq -e 'type=="array"' /tmp/set_envs.json >/dev/null || { echo "::error::envs response is not a JSON array"; return 1; }
+            # Re-assert the pre-check guard right before writing (closes the
+            # window between the pre-check step and this one).
+            if [ "$key" = "DASHBOARD_AUTH" ] && [ "$(jq '[.[] | select(.key=="DASHBOARD_AUTH" and .value!="off")] | length' /tmp/set_envs.json)" != "0" ]; then
+              echo "::error::DASHBOARD_AUTH changed since pre-check; refusing"
+              return 1
+            fi
             for eu in $(jq -r --arg k "$key" '.[] | select(.key==$k) | .uuid' /tmp/set_envs.json); do
               del=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X DELETE \
                 -H @"$AUTH_H" "$COOLIFY_BASE/applications/$uuid/envs/$eu")

@@ -182,6 +182,16 @@ describe("provision-dashboard-auth-env.yml", () => {
     expect(need200).toBeGreaterThan(get);
     expect(needArray).toBeGreaterThan(need200);
     expect(body.indexOf("-X DELETE")).toBeGreaterThan(needArray);
+    // F3: the DASHBOARD_AUTH guard is re-asserted inside set_env, after the
+    // array check and before any DELETE/POST.
+    const reGuard = body.indexOf(
+      `[ "$key" = "DASHBOARD_AUTH" ] && [ "$(jq '[.[] | select(.key=="DASHBOARD_AUTH" and .value!="off")] | length' /tmp/set_envs.json)" != "0" ]`
+    );
+    const refuse = body.indexOf("::error::DASHBOARD_AUTH changed since pre-check; refusing");
+    expect(reGuard).toBeGreaterThan(needArray);
+    expect(refuse).toBeGreaterThan(reGuard);
+    expect(body.slice(refuse, refuse + 120)).toMatch(/\n\s+return 1/);
+    expect(body.indexOf("-X DELETE")).toBeGreaterThan(refuse);
     // No GET inside a for-loop command substitution (a failure there is swallowed).
     expect(body).not.toMatch(/for \w+ in \$\(curl/);
     // POST body piped on stdin, not in argv.
@@ -223,8 +233,14 @@ describe("check-supabase-auth-settings.yml", () => {
     expect(alert).toContain("needs: check");
     expect(alert).toContain("if: failure()");
     expect(alert).toMatch(/permissions:\n\s+issues: write/);
-    expect(alert).toContain("gh issue create");
+    // Keyed on a repo label outsiders cannot apply, not on a title search.
+    expect(alert).toContain('LABEL="adr-0011-auth-check"');
+    expect(alert).toContain('gh label create "$LABEL" --color B60205 --force');
+    expect(alert).toContain('gh issue list --state open --label "$LABEL"');
+    expect(alert).not.toMatch(/--search/);
+    expect(alert).toContain('gh issue create --title "$TITLE" --label "$LABEL"');
     expect(alert).toContain("gh issue comment");
+    expect(alert).toContain("drift, or the check itself broke");
     expect(alert).not.toContain("secrets.");
     const check = settings.slice(0, alertAt);
     expect(check).not.toContain("issues: write");

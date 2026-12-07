@@ -191,13 +191,16 @@ describe("evaluateAuthSettings", () => {
     expect(evaluateAuthSettings(s).failures.join("\n")).toMatch(/passkeys_enabled: not a boolean/);
   });
 
-  it("fails when an unrecognised top-level *_enabled flag is true", () => {
-    const s = goodSettings();
-    s.web3_enabled = true;
-    const r = evaluateAuthSettings(s);
-    expect(r.ok).toBe(false);
-    expect(r.failures.join("\n")).toMatch(/web3_enabled: unrecognised feature flag is ON/);
-  });
+  it.each([true, "true", 1, null])(
+    "fails when an unrecognised top-level *_enabled flag is %s (not exactly false)",
+    (value) => {
+      const s = goodSettings();
+      s.web3_enabled = value;
+      const r = evaluateAuthSettings(s);
+      expect(r.ok).toBe(false);
+      expect(r.failures.join("\n")).toMatch(/web3_enabled: unrecognised feature flag is not false/);
+    }
+  );
 
   it("ignores an unrecognised top-level *_enabled flag that is false", () => {
     const s = goodSettings();

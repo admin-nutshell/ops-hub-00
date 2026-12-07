@@ -24,7 +24,7 @@
  *     disable_signup, mailer_autoconfirm, phone_autoconfirm, sms_provider,
  *     saml_enabled, saml_private_key_next_configured, passkeys_enabled }
  * `passkeys_enabled` is checked only when present (newer field); any other
- * unrecognised top-level `*_enabled` flag that is true fails.
+ * unrecognised top-level `*_enabled` flag that is not exactly false fails.
  * The hosted version can differ. Every check is fail-closed (a missing or
  * non-boolean field FAILS), so a shape mismatch shows up as a failure, never
  * as a false pass.
@@ -172,15 +172,15 @@ export function evaluateAuthSettings(body: unknown): SettingsCheck {
     }
   }
 
-  // Any OTHER top-level `*_enabled` flag that is true is a sign-in feature we
-  // have not reviewed (e.g. one added upstream later): fail.
+  // Any OTHER top-level `*_enabled` flag that is not exactly `false` is a
+  // sign-in feature we have not reviewed (e.g. one added upstream later): fail.
   for (const [field, got] of Object.entries(settings)) {
     if (!field.endsWith("_enabled")) continue;
     if (Object.hasOwn(TOP_LEVEL_REQUIRED, field) || Object.hasOwn(TOP_LEVEL_IF_PRESENT, field)) {
       continue;
     }
-    if (got === true) {
-      failures.push(`${field}: unrecognised feature flag is ON, expected off`);
+    if (got !== false) {
+      failures.push(`${field}: unrecognised feature flag is not false`);
     }
   }
 

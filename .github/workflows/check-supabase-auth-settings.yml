@@ -11,7 +11,7 @@ name: Check Supabase Auth settings (ADR-0011, scheduled, read-only)
 #     (§3: every non-email provider off; providers added upstream later are
 #     caught too), saml_enabled = false
 #   * passkeys_enabled = false WHEN PRESENT (newer field; absence is not a
-#     failure), and no other top-level `*_enabled` flag is true
+#     failure), and every other top-level `*_enabled` flag is exactly false
 #   * external.anonymous_users = false        (§3: anonymous sign-ins off)
 #   * mailer_autoconfirm = false              (§3: "Confirm email" on -- one
 #     more §3 control this endpoint exposes; beyond the three §4 names)
@@ -116,13 +116,17 @@ jobs:
         run: |
           set -euo pipefail
           TITLE="ADR-0011: Supabase Auth settings check failing"
-          N=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title \
+          LABEL="adr-0011-auth-check"
+          # Keyed on a label outsiders cannot apply, so nobody else's issue
+          # with the same title can be picked up.
+          gh label create "$LABEL" --color B60205 --force
+          N=$(gh issue list --state open --label "$LABEL" --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
-          BODY="The scheduled Supabase Auth settings check failed: $RUN_URL -- open the run to see which ADR-0011 §3 control drifted (field names only; no values are printed)."
+          BODY="The scheduled Supabase Auth settings check failed (drift, or the check itself broke: missing secret, failed install): $RUN_URL -- open the run to see which step failed (field names only; no values are printed)."
           if [ -n "$N" ]; then
             gh issue comment "$N" --body "$BODY"
             echo "commented on issue #$N"
           else
-            gh issue create --title "$TITLE" --body "$BODY"
+            gh issue create --title "$TITLE" --label "$LABEL" --body "$BODY"
             echo "opened a new issue"
           fi
