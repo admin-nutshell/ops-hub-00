@@ -8,7 +8,6 @@ import type { Pool } from "pg";
 // across the package boundary themselves.
 import { createLazyPool } from "../../src/inngest/utils";
 import {
-  isTrustedOrigin,
   parseAllowedOrigins,
   resolveWriteScope,
   resolveProductWriteScope,
@@ -27,6 +26,8 @@ import {
 import { triggerRepoInspect } from "../../src/metrics/repoInspect";
 import { triggerVulnDetect } from "../../src/metrics/vulnDetect";
 import { triggerFixAuthor, validateFixAuthorTriggerInput } from "../../src/metrics/fixAuthor";
+import { isTrustedAuthOrigin, parseAuthMode } from "../../src/http/dashboardAuth";
+import { requireMember } from "./auth";
 
 export { SettingsWriteError, ValidationError };
 
@@ -67,13 +68,36 @@ export type RequestOriginInfo = Pick<
   "originHeader" | "refererHeader" | "requestHost"
 >;
 
+// ADR-0011 C5: under DASHBOARD_AUTH=enforce the origin allowlist is
+// mandatory (no same-host fallback; unset means every write is refused).
+// Under `off` this is exactly today's isTrustedOrigin check.
 function assertTrustedOrigin(origin: RequestOriginInfo): void {
-  const allowed = isTrustedOrigin({
-    ...origin,
-    allowedOrigins: parseAllowedOrigins(process.env.DASHBOARD_ALLOWED_ORIGINS),
-  });
+  const allowed = isTrustedAuthOrigin(
+    parseAuthMode(process.env.DASHBOARD_AUTH),
+    origin,
+    parseAllowedOrigins(process.env.DASHBOARD_ALLOWED_ORIGINS)
+  );
   if (!allowed) {
     throw new OriginRejectedError();
+  }
+}
+
+// ADR-0011 §1 — the membership gate on every route-handler binding (a proxy
+// can be bypassed). Under DASHBOARD_AUTH=off requireMember() returns at once
+// with no lookup, so writes behave exactly as today. Audit actor stays
+// "dashboard" until PR 6.
+async function assertMember(): Promise<void> {
+  const gate = await requireMember();
+  switch (gate.kind) {
+    case "off":
+    case "member":
+      return;
+    case "unauthenticated":
+      throw new SettingsWriteError("unauthenticated", 401);
+    case "forbidden":
+      throw new SettingsWriteError("forbidden", 403);
+    case "unavailable":
+      throw new SettingsWriteError("auth unavailable", 503);
   }
 }
 
@@ -94,6 +118,7 @@ function requireProductScope() {
 }
 
 export async function writeSlaConfig(rawPayload: unknown, origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const patch = validateSlaPatch(rawPayload);
@@ -101,6 +126,7 @@ export async function writeSlaConfig(rawPayload: unknown, origin: RequestOriginI
 }
 
 export async function writeModelRouting(rawPayload: unknown, origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const input = validateModelRoutingInput(rawPayload);
@@ -108,6 +134,7 @@ export async function writeModelRouting(rawPayload: unknown, origin: RequestOrig
 }
 
 export async function writeFeatureFlagToggle(rawPayload: unknown, origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const input = validateFeatureFlagInput(rawPayload);
@@ -120,6 +147,7 @@ export async function writeFeatureFlagToggle(rawPayload: unknown, origin: Reques
 // DB pool: see triggerRepoInspect's doc comment for why this path never
 // touches the database directly.
 export async function triggerRepoInspectRequest(origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireProductScope();
   return triggerRepoInspect(scope.productId);
@@ -131,6 +159,7 @@ export async function triggerRepoInspectRequest(origin: RequestOriginInfo) {
 // via resolveProductWriteScope, no DB pool — see triggerVulnDetect's doc
 // comment for why this path never touches the database directly).
 export async function triggerVulnDetectRequest(origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireProductScope();
   return triggerVulnDetect(scope.productId);
@@ -144,6 +173,7 @@ export async function triggerVulnDetectRequest(origin: RequestOriginInfo) {
 // surface; a forged/foreign finding id is a no-op skip inside the Inngest
 // function, not a cross-product read from this route.
 export async function triggerFixAuthorRequest(rawPayload: unknown, origin: RequestOriginInfo) {
+  await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireProductScope();
   const input = validateFixAuthorTriggerInput(rawPayload);

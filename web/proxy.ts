@@ -1,0 +1,107 @@
+import { NextResponse, type NextRequest } from "next/server";
+import {
+  resolveAuthConfig,
+  decideProxyPre,
+  isApiPath,
+  loginRedirectPath,
+} from "../src/http/dashboardAuth";
+import { auditAuth, createAuthClient, validateSession } from "./lib/authCore";
+
+// ADR-0011 §1 — first of two fail-closed layers (Next 16 renamed
+// middleware.ts to proxy.ts; it runs in the Node.js runtime). The second
+// layer is requireMember() in the protected layout, pages and route bindings,
+// because a proxy can be bypassed.
+//
+// DASHBOARD_AUTH=off: every non-auth path returns NextResponse.next() BEFORE
+// any Supabase client exists — no network call, no cookie, no database query.
+// That is exactly today's behaviour (basic auth only).
+
+const NO_STORE_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+};
+
+function withHeaders(res: NextResponse): NextResponse {
+  for (const [k, v] of Object.entries(NO_STORE_HEADERS)) res.headers.set(k, v);
+  return res;
+}
+
+export async function proxy(request: NextRequest): Promise<NextResponse> {
+  const cfg = resolveAuthConfig(process.env);
+  const { pathname, search } = request.nextUrl;
+  const pre = decideProxyPre(cfg, pathname, search);
+
+  switch (pre.kind) {
+    case "passthrough":
+      return NextResponse.next();
+    case "not-found":
+      return new NextResponse("Not Found", { status: 404 });
+    case "redirect-clean-login":
+      // 303 to a clean URL; the token never reaches a page, a log line or a Referer.
+      return withHeaders(NextResponse.redirect(new URL("/login", request.url), 303));
+    case "unavailable":
+      return isApiPath(pathname)
+        ? withHeaders(NextResponse.json({ ok: false, error: "auth unavailable" }, { status: 503 }))
+        : withHeaders(new NextResponse("Service Unavailable", { status: 503 }));
+    case "auth-page":
+      return withHeaders(NextResponse.next());
+    case "check-session":
+      break;
+  }
+
+  // enforce + protected path: refresh the session (cookies written to BOTH the
+  // request, so Server Components see fresh tokens, and the response).
+  let response = NextResponse.next({ request });
+  const supabase = createAuthClient(cfg, {
+    getAll: () => request.cookies.getAll().map((c) => ({ name: c.name, value: c.value })),
+    set: (name, value, options) => {
+      request.cookies.set(name, value);
+      // Re-create the response so it forwards the updated request cookies,
+      // carrying over every Set-Cookie already added (a session is several
+      // chunked cookies; dropping one would corrupt it).
+      const already = response.cookies.getAll();
+      response = NextResponse.next({ request });
+      for (const c of already) response.cookies.set(c);
+      response.cookies.set(name, value, options);
+    },
+  });
+
+  const session = await validateSession(supabase, cfg);
+  const deny = (): NextResponse => {
+    const res = isApiPath(pathname)
+      ? NextResponse.json({ ok: false, error: "unauthenticated" }, { status: 401 })
+      : NextResponse.redirect(new URL(loginRedirectPath(pathname, search), request.url), 303);
+    for (const c of response.cookies.getAll()) res.cookies.set(c);
+    return withHeaders(res);
+  };
+
+  if (!session) return deny();
+
+  if (session.expired) {
+    // 7-day absolute max (ADR §3): revoke server-side (scope local), not just
+    // drop the cookie. signOut clears the cookies through the adapter above.
+    try {
+      await supabase.auth.signOut({ scope: "local" });
+    } catch {
+      // Still deny; the cookie deletion below is unconditional.
+    }
+    await auditAuth(cfg, "auth.session_expired_revoked", session.userId, { reason: "max_age" });
+    const res = deny();
+    if (cfg.cookieName) {
+      for (const c of request.cookies.getAll()) {
+        if (c.name === cfg.cookieName || c.name.startsWith(`${cfg.cookieName}.`)) {
+          res.cookies.set(c.name, "", { path: "/", maxAge: 0, secure: true, httpOnly: true, sameSite: "lax" });
+        }
+      }
+    }
+    return res;
+  }
+
+  return response;
+}
+
+export const config = {
+  // Everything except Next's static assets and image optimisation. Kept as a
+  // constant (Next analyses it at build time).
+  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+};

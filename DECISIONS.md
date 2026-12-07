@@ -9982,3 +9982,24 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   (not in the repo) and prod is blocked until it is pinned in a reviewed PR.
   DASHBOARD_ALLOWED_ORIGINS is deferred to the staging `enforce` step.
 -> docs/adr/0011-dashboard-user-accounts.md ("Results after PR 2 was applied", "PR 3 notes")
+
+### 2026-12-07 — ADR-0011 PR 3 applied on staging; PR 4 split into 4a/4b (Tech Lead)
+
+```
+2026-12-07 [Founder] PR 3 (#605) merged. Founder created the two GitHub secrets, ran the
+  settings check (green) and provision-dashboard-auth-env target=staging (green, no
+  leak). Staging dashboard app now has SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY,
+  DASHBOARD_AUTH=off, DASHBOARD_PUBLIC_URL. No redeploy; nothing reads them yet.
+2026-12-07 [Tech Lead] ADR-0011 PR 4 split for reviewability:
+  - 4a: flag, proxy.ts, route groups, sign-in/out, __Host- cookies, requireMember +
+    app.current_dashboard_user GUC + lazy profile, throttle, auth audit, 7-day check
+    with server-side revoke on the next request. `off` = today's behaviour (tested).
+  - 4b: POST-to-confirm /auth/confirm, set-password + N9, idle-expiry proof + optional
+    pg_cron file, §8 live RLS tests, Traefik redaction step. All before the first invite.
+  - /forgot-password stays in PR 5 per ADR §6.
+  Source-confirmed: amr survives refresh (7-day start is stable); invite/recovery
+  verifyOtp yields amr method "otp" (N9 in 4b needs a session-bound marker too).
+  Precondition recorded: prod has no DASHBOARD_AUTH row (unset = enforce); it must get
+  `off` before any prod dashboard redeploy after 4a.
+-> docs/adr/0011-dashboard-user-accounts.md ("PR 4 notes")
+```

@@ -1,20 +1,21 @@
 import { Suspense } from "react";
-import { TopBar } from "../components/TopBar";
-import { NavTabs } from "../components/NavTabs";
+import { gatePage } from "@/components/AuthGate";
+import { TopBar } from "@/components/TopBar";
+import { NavTabs } from "@/components/NavTabs";
 import {
   SlaAttainmentCard,
   OpenTicketsCard,
   AgentCostCard,
   EvalHealthCard,
   DeflectionCard,
-} from "../components/PillarCards";
-import { TicketQueue } from "../components/TicketQueue";
-import { PipelinePanel } from "../components/PipelinePanel";
-import { SystemHealthPanel } from "../components/SystemHealthPanel";
-import { PlatformIncidentsPanel } from "../components/PlatformIncidentsPanel";
-import { RepoInspectPanel } from "../components/RepoInspectPanel";
-import { VulnFindingsPanel } from "../components/VulnFindingsPanel";
-import { CardSkeleton, PanelSkeleton } from "../components/Skeleton";
+} from "@/components/PillarCards";
+import { TicketQueue } from "@/components/TicketQueue";
+import { PipelinePanel } from "@/components/PipelinePanel";
+import { SystemHealthPanel } from "@/components/SystemHealthPanel";
+import { PlatformIncidentsPanel } from "@/components/PlatformIncidentsPanel";
+import { RepoInspectPanel } from "@/components/RepoInspectPanel";
+import { VulnFindingsPanel } from "@/components/VulnFindingsPanel";
+import { CardSkeleton, PanelSkeleton } from "@/components/Skeleton";
 
 // Force dynamic rendering — same reasoning as settings/page.tsx's identical
 // directive (read it there for the full incident writeup): RepoInspectPanel
@@ -33,7 +34,11 @@ export const dynamic = "force-dynamic";
 // itself stays read-only; nothing here writes except RepoInspectPanel's (S1)
 // and VulnFindingsPanel's (S2) trigger buttons — both only send an Inngest
 // event, never touch this page's own DB reads.
-export default function DashboardPage() {
+export default async function DashboardPage() {
+  // ADR-0011 §1: page-level membership gate (no-op under DASHBOARD_AUTH=off).
+  const blocked = await gatePage();
+  if (blocked) return blocked;
+
   return (
     <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-8 pt-8 pb-[72px]">
       <Suspense fallback={<div className="h-14 animate-pulse rounded-xl bg-surface" />}>

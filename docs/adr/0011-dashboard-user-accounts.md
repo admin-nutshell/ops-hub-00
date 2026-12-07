@@ -437,3 +437,48 @@ PR 2 (#604) was merged. The founder applied both migration files in the Supabase
 - **Live auth mode is never overwritten.** The provisioning workflow refuses to run (nothing changed) if any existing `DASHBOARD_AUTH` row has a value other than `off`. A GitHub `environment:` with a required reviewer will be added to the workflow before the prod UUID is pinned.
 - **Prod dashboard app UUID.** It is not recorded in the repo; the T-70 app was deleted. The provisioning workflow has a placeholder for it and refuses prod until a reviewed follow-up PR pins the UUID. Before writing, the workflow also checks that each app's domain matches.
 - **`DASHBOARD_ALLOWED_ORIGINS`** is not set by PR 3, because the write guards already read it today. It must be set before staging moves to `enforce` (§6 step 6).
+
+### PR 4 notes (2026-12-07)
+
+**PR 4 is split into two PRs** so each is reviewable:
+- **PR 4a (this one):** the `DASHBOARD_AUTH` flag, `web/proxy.ts`, the `(protected)`/`(auth)` route groups, sign-in and sign-out, the `__Host-` cookies, `requireMember()` with the `app.current_dashboard_user` GUC and the lazy profile row, the throttle, auth audit rows, and the 7-day check with server-side revoke on the next request.
+- **PR 4b (next):**
+  - `GET`/`POST /auth/confirm` (POST-to-confirm);
+  - `/auth/set-password` with the N9 gate;
+  - the idle-session expiry proof, plus the pg_cron fallback as a separate founder-applied file used only if the plan lacks the session time-box;
+  - the §8 live RLS tests (GUC positive/negative controls; a claimless `authenticated` JWT reads zero rows);
+  - the Traefik query-string redaction step.
+
+  All of 4b must be merged before the first invite (§6 step 5).
+- **`/forgot-password` is not built in PR 4.** §6 puts that page in PR 5 ("only here"). PR 4a reserves the path as public and gives the throttle a bucket for it.
+
+**Facts confirmed from source, not memory:**
+- **`amr` survives refresh.** The 7-day start is taken from GoTrue's `amr`. That claim is built from the session's stored claims (`mfa_amr_claims`), and a refresh grant does not add or move a claim (`supabase/auth` `internal/tokens/service.go` → `GenerateAccessToken` → `CalculateAALAndAMR`), so the start does not reset on refresh. The app uses the earliest non-`token_refresh` timestamp and treats a missing or malformed `amr` as expired.
+- **N9 detail for PR 4b.** `verifyOtp` with type `invite` or `recovery` issues the session with amr method **`otp`**, not `invite`/`recovery` (`internal/api/verify.go`, `verifyPost` → `issueRefreshToken(..., models.OTP, ...)`). The amr method alone cannot tell invite, recovery and email OTP apart. PR 4b's gate therefore combines three checks:
+  - amr is `otp` only;
+  - the `otp` timestamp is recent;
+  - a short-lived, HttpOnly marker cookie, set by our own origin-checked `POST /auth/confirm`, is bound to the new session's `session_id`.
+- **`@supabase/ssr` 0.12.7 cookies.**
+  - `cookieOptions.name` becomes the storage key.
+  - Chunks are named `<name>.0`, `<name>.1`, …, so they keep the `__Host-` prefix.
+  - The library would otherwise write `httpOnly: false` and a 400-day `maxAge`. Every write therefore passes through `hardenCookieOptions`, which forces HttpOnly, Secure, SameSite=Lax, `Path=/`, no `Domain`, and a lifetime capped at the session max age.
+- **The cookie's `<env>` segment** comes from the `DASHBOARD_PUBLIC_URL` host (for example `ops-dashboard-staging` gives `__Host-ops-dash-staging-auth`). It is never taken from the request.
+- **Next 16.5 `proxy.ts`** runs in the Node.js runtime (the runtime option is not allowed there). Server Functions are POSTs to their page's route, so the proxy covers them; each action still re-checks on its own.
+
+**Behaviour under `DASHBOARD_AUTH=off` (the rollback state):**
+- Every non-auth path is passed through before any Supabase client exists: no network call, no cookie, no query.
+- `requireMember()` returns at once.
+- The write routes' origin check is exactly today's rule.
+- The audit actor for existing writes stays `"dashboard"` (PR 6 changes it).
+
+Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request carrying `token_hash` on any other path is sent to a clean `/login`. Unit tests and static tests pin all of this.
+
+**Preconditions before `enforce` on any app (owner: Production Manager, read-only checks):**
+1. **Throttle IP source.** `DASHBOARD_TRUST_XFF=rightmost` may be set only after two facts are proven and recorded:
+   - (1) the dashboard container publishes no host port, so it is reachable only through Traefik;
+   - (2) no CDN or other proxy sits in front of Traefik. A public DNS lookup should show the host resolving straight to the Coolify server.
+
+   Until both are recorded, the variable stays unset and the throttle uses one shared bucket plus the per-email cap (Fable ruling (b)).
+2. **Prod.** Prod has no `DASHBOARD_AUTH` row, because PR 3 refused prod over the UUID placeholder, and an unset flag means `enforce`. **Before any prod dashboard rebuild or redeploy after PR 4a is merged**, prod must get `DASHBOARD_AUTH=off` through the PR 3 workflow, once the prod UUID is pinned and the `environment:` reviewer is added. Otherwise prod returns 503 everywhere. Nothing redeploys the dashboard automatically (`main-deploy.yml` does not cover `web/**`), so this is a manual gate, not a race.
+3. **Staging `enforce` (§6 step 6)** also needs `DASHBOARD_ALLOWED_ORIGINS` set. Without it, everything is refused under `enforce`.
+4. **Traefik access logs** on both dashboard hosts must drop or redact query strings on every path, including `/` (§3 "Never log"). PR 4b adds the verification step. This must be done before the first invite.
