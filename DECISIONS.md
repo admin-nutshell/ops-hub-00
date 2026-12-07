@@ -9898,3 +9898,62 @@ staging, by someone with Coolify + Supabase SQL Editor access.
 -> memory: `project_ops_hub_product_reboot`, `feedback_never_bypass_blocked_tool_calls`, `feedback_never_self_supply_founder_confirmation`
 -> PRs: #536, #537, #538 (S1) / #540, #541 (deploy-pipeline fix) / #543, #544 (S2) -- all merged, all independently reviewed, none self-merged
 -> gap analysis source: `C:\Projects\ops-hub\gap-analysis-00.md`
+
+### 2026-12-06 — ADR-0011 proposed: dashboard user accounts via Supabase Auth + Profile page (Tech Lead)
+
+```
+2026-12-06 [Tech Lead] ADR-0011 (Proposed). The founder chose Option A directly in chat
+  (Supabase Auth hosted accounts + a Profile page; audience: founder only for now, with room
+  for people/roles later). This is the first instance of a new capability class.
+  The founder's words are the founder-only sign-off.
+  Security Lead (Fable) review: approve with conditions at 999129d. C1-C6 and F7-F11 are
+  applied in the ADR.
+  Design:
+  - Auth is server-side only (@supabase/ssr, __Host- HttpOnly cookies, no NEXT_PUBLIC_* keys).
+  - ops_hub_app is unchanged. The user maps to a transaction-local GUC,
+    app.current_dashboard_user.
+  - A per-environment dashboard_members row is required (disabled_at checked in RLS).
+  - profiles is own-row only, with UPDATE limited to display_name.
+  - C1: PR 2 drops `authenticated` from all 12 policies and revokes anon/authenticated on
+    public. This closes a live exposure: eval_gate_runs_select allowed project_id IS NULL
+    rows to any Supabase user.
+  - C2/C3: the direct Supabase path is the real perimeter. Sign-up off NOW; a read-only SQL
+    check gates the first invite.
+  Founder answers:
+  - MFA comes right after v1, HARD DEADLINE within 30 days of prod go-live (sooner if a
+    second user or opsadmin retirement comes first). If missed: a FOUNDER_QUEUE entry is
+    filed and no second user is added. 2-step login now on the founder's Supabase account
+    and on the provider hosting the personal mailbox.
+  - Reset emails are sent from support@. The account email is a personal mailbox.
+  - Sessions last up to 7 days, with a server-side revoke at expiry.
+  Delta review (Fable, c1c755b): N1-N11 applied. The appendix SQL is corrected (FreeScout
+  tables live in public, owned by freescout_user; effective-privilege checks). It is run as
+  a baseline TODAY; any FreeScout exposure is a PIPEDA stop.
+  The Traefik basic-auth gate (opsadmin) STAYS as an outer lock.
+  Supersedes the T-57 note (basic auth as the ONLY gate) and FQ-66 Option B (the audit actor
+  is now the user).
+-> docs/adr/0011-dashboard-user-accounts.md
+```
+
+### 2026-12-07 — ADR-0011 appendix baseline run recorded (founder-run, read-only)
+
+```
+2026-12-07 [Tech Lead] The founder ran the ADR-0011 appendix checks in the Supabase SQL
+  Editor. Only counts and table names were recorded.
+  - Sign-up was switched OFF and 2-step login was set up on the founder's Supabase account,
+    both today.
+  - (d): 24 freescout_user tables, all anon/authenticated privileges false, RLS off on all of
+    them. They are protected only by having no grants; PR 2 must not regress that, and its
+    test asserts it.
+  - (c): 66 RLS-off tables, all LiteLLM (LiteLLM_*, _prisma_migrations), owned by postgres,
+    in public of the same project. They are not in supabase/migrations.
+  - (c2): anon 0 / authenticated 0 of those 66, so they are not reachable today. They are a
+    listed exception in (c). PR 2 must not break LiteLLM (confirm its DB role). The
+    default-privilege revoke (f) covers tables that future LiteLLM upgrades create.
+  - (g): no SECURITY DEFINER functions in public.
+  - (j): 1 user, support@ (founder-created 2026-12-04, never signed in, no membership).
+  - (a), (b), (e), (f) were deliberately not run; PR 2 runs them before and after.
+  Customer tickets go to helpdesk@, not support@. The founder's login email must not be a
+  FreeScout-ingested mailbox (helpdesk@, info@).
+-> docs/adr/0011-dashboard-user-accounts.md (Appendix, "Baseline results (2026-12-07)")
+```
