@@ -67,6 +67,42 @@ jobs:
           [ -n "$DASH_PASSWORD" ] || { echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD not set"; exit 1; }
           [ "$DASHBOARD_UUID" != "__DASHBOARD_UUID__" ] || { echo "::error::DASHBOARD_UUID placeholder was never filled in"; exit 1; }
 
+      - name: Pre-check -- password and hash must belong together (before touching the live app)
+        run: |
+          # Fails BEFORE any change to the live dashboard if the two secrets do not
+          # match each other, so a bad paste cannot lock everyone out. Prints only
+          # non-secret facts (lengths, counts, the username) -- never a value.
+          RAW="${USERHASH//\$\$/\$}"
+          USER_PART="${RAW%%:*}"
+          HASH="${RAW#*:}"
+          DOLLARS=$(printf '%s' "$USERHASH" | tr -cd '$' | wc -c)
+          echo "username in hash: $USER_PART"
+          echo "userhash length: ${#USERHASH} (expect ~49), dollar signs: $DOLLARS (expect 6, written as \$\$apr1\$\$salt\$\$hash)"
+          echo "password length: ${#DASH_PASSWORD}"
+          if [[ "$DASH_PASSWORD" =~ [[:space:]] ]]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_PASSWORD contains a space or line break. Re-paste it with nothing before or after."
+            exit 1
+          fi
+          if [[ "$USERHASH" =~ [[:space:]] ]]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_USERHASH contains a space or line break. Re-paste it as one single line."
+            exit 1
+          fi
+          if [ "$DOLLARS" != "6" ]; then
+            echo "::error::DASHBOARD_BASIC_AUTH_USERHASH must have every dollar sign doubled (6 in total, found $DOLLARS). Re-paste the generated userhash exactly."
+            exit 1
+          fi
+          case "$HASH" in
+            '$apr1$'*) ;;
+            *) echo "::error::DASHBOARD_BASIC_AUTH_USERHASH is not in the expected opsadmin:\$\$apr1\$\$... form."; exit 1 ;;
+          esac
+          SALT=$(printf '%s' "$HASH" | cut -d'$' -f3)
+          CALC=$(printf '%s' "$DASH_PASSWORD" | openssl passwd -apr1 -salt "$SALT" -stdin)
+          if [ "$CALC" != "$HASH" ]; then
+            echo "::error::PASSWORD AND HASH DO NOT MATCH. The two secrets were not made from the same password. Nothing was changed on the dashboard. Re-paste BOTH secrets from the same generated pair."
+            exit 1
+          fi
+          echo "OK -- password and hash match each other. Proceeding."
+
       - name: Confirm the app has a domain
         id: fqdn
         run: |
