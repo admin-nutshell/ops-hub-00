@@ -29,7 +29,7 @@ If it happens again soon, someone is guessing: leave the lockout in place, check
 - The password-reset email (once PR 5 ships `/forgot-password`) is a separate path with its own throttle bucket.
 - `DASHBOARD_AUTH=off` through the PR 3 provisioning workflow is the full rollback (Traefik basic auth still protects the dashboard). Never delete the `DASHBOARD_AUTH` row: unset means `enforce`.
 
-**Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2); a pre-invite checklist item, §6 step 5), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network; each client then also gets its own link bucket. Until then the per-email cap and the link bucket stay global on purpose.
+**Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2); the proof is run and recorded before the first invite, §6 step 5), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network; each client then also gets its own link bucket. Until then the per-email cap and the link bucket stay global on purpose.
 
 ---
 
