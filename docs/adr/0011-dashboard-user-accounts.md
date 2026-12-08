@@ -185,7 +185,7 @@ URL config:
   2. **Today:** run the Appendix as a **baseline**. It is read-only, and it answers a question that exists independently of this ADR: is any FreeScout customer-message table reachable with the public key? **If any (d) column shows true, treat it as a PIPEDA incident and stop.**
   3. PR 2 applied; Appendix re-run (expected results below).
   4. PR 3, then PR 4, then deploy staging with `off`.
-  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified, and the `DASHBOARD_TRUST_XFF=rightmost` proof (PR 4 notes, precondition 1) is either recorded or explicitly deferred (then the throttle stays on the shared buckets). The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
+  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified, and the `DASHBOARD_TRUST_XFF=rightmost` proof (PR 4 notes, precondition 1) has been run and its result recorded (if it fails, `DASHBOARD_TRUST_XFF` stays unset and the throttle stays on the shared buckets). The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
   6. Staging set to `enforce`.
   7. PR 5 and PR 6 merged and deployed to staging.
   8. QA e2e and founder checks, including the reset email and profile.
