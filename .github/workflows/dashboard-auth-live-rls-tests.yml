@@ -20,8 +20,9 @@ name: Dashboard auth live RLS tests (ADR-0011 §8, dispatch-only)
 #      "writes are denied": has_table_privilege covers insert/update/delete.
 #   3. The Data API (PostgREST) with the publishable key only (anon), and
 #      with a claimless `authenticated` JWT from the QA account: every public
-#      table and view must be DENIED (401/403/404). A 200 is a FAIL, even with
-#      an empty body: after PR 2 no grant should exist at all.
+#      table and view must be DENIED by PostgREST itself (401/403 with code
+#      42501, or 404 with PGRST205 = not exposed), and at least one 42501 must
+#      be seen. A 200, or any answer without a PostgREST code, is a FAIL.
 #
 # The QA account does not exist yet. Until the founder creates it and sets
 # the two secrets below, step 3's JWT part and T7 are SKIPPED and the run is
@@ -106,8 +107,8 @@ jobs:
       - name: The DB login is the ops_hub_app login, not an admin role
         run: |
           set -euo pipefail
-          ROLE=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -c "select rolsuper::text || ',' || pg_has_role(current_user, 'ops_hub_app', 'MEMBER')::text from pg_roles where rolname = current_user")
-          [ "$ROLE" = "false,true" ] || { echo "::error::the login is a superuser or not an ops_hub_app member ($ROLE)"; exit 1; }
+          ROLE=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -c "select rolsuper::text || ',' || pg_has_role(current_user, 'ops_hub_app', 'USAGE')::text from pg_roles where rolname = current_user")
+          [ "$ROLE" = "false,true" ] || { echo "::error::the login is a superuser or does not inherit ops_hub_app ($ROLE)"; exit 1; }
           echo "PASS login is a non-superuser member of ops_hub_app"
 
       - name: Sign in the QA account (claimless authenticated JWT; masked)
@@ -183,26 +184,39 @@ jobs:
           TOTAL=$(grep -c . /tmp/tables.txt || true)
           [ "$TOTAL" -gt 0 ] || { echo "::error::no public tables listed (positive control failed)"; exit 1; }
           FAIL=0
+          BASE="${SB_URL%/}"
           probe() { # $1 = label, $2 = Authorization header value (or empty)
-            local label="$1" auth="$2" denied=0 bad=0 t code enc
+            # A denial must come FROM PostgREST: the body's error `code` is read
+            # (never printed). 401/403 + 42501 = permission denied; 404 +
+            # PGRST205 = not exposed. Anything else, including a 404 with no
+            # PostgREST code (a wrong URL or a gateway page), is a FAIL, so the
+            # probe cannot pass without reaching the Data API.
+            local label="$1" auth="$2" bad=0 t http pcode enc
+            : > /tmp/tally.txt
             while IFS= read -r t; do
               [ -n "$t" ] || continue
               enc=$(jq -rn --arg t "$t" '$t|@uri')
               if [ -n "$auth" ]; then
-                code=$(curl -s --max-time 20 -o /dev/null -w "%{http_code}" \
-                  -H "apikey: $SB_KEY" -H "Authorization: $auth" \
-                  "$SB_URL/rest/v1/$enc?select=*&limit=1")
+                http=$(curl -s --max-time 20 -o /tmp/pgrst.json -w "%{http_code}"                   -H "apikey: $SB_KEY" -H "Authorization: $auth"                   "$BASE/rest/v1/$enc?select=*&limit=1" || true)
               else
-                code=$(curl -s --max-time 20 -o /dev/null -w "%{http_code}" \
-                  -H "apikey: $SB_KEY" "$SB_URL/rest/v1/$enc?select=*&limit=1")
+                http=$(curl -s --max-time 20 -o /tmp/pgrst.json -w "%{http_code}"                   -H "apikey: $SB_KEY" "$BASE/rest/v1/$enc?select=*&limit=1" || true)
               fi
-              case "$code" in
-                401|403|404) denied=$((denied+1)) ;;
-                *) bad=$((bad+1)); echo "FAIL [$label] $t -> HTTP $code (expected a denial)" ;;
+              pcode=$(jq -r 'if type == "object" then (.code // "none") else "none" end' /tmp/pgrst.json 2>/dev/null || echo "none")
+              rm -f /tmp/pgrst.json
+              case "$pcode" in *[!A-Za-z0-9_]*|"") pcode="other" ;; esac
+              echo "$http/$pcode" >> /tmp/tally.txt
+              case "$http/$pcode" in
+                401/42501|403/42501|404/PGRST205) ;;
+                *) bad=$((bad+1)); echo "FAIL [$label] $t -> HTTP $http, code $pcode (expected a PostgREST denial)" ;;
               esac
             done < /tmp/tables.txt
-            echo "[$label] $denied/$TOTAL denied, $bad not denied"
-            [ "$bad" = "0" ]
+            echo "[$label] tally (HTTP/code -> tables):"
+            sort /tmp/tally.txt | uniq -c | awk '{print "  " $2 " -> " $1}'
+            DENIED42501=$(grep -cE '^40[13]/42501$' /tmp/tally.txt || true)
+            echo "[$label] $TOTAL tables, $bad not denied, $DENIED42501 denied with 42501"
+            [ "$bad" = "0" ] || return 1
+            # At least one real permission denial proves PostgREST was reached and enforcing.
+            [ "$DENIED42501" -gt 0 ] || { echo "FAIL [$label] no 42501 denial seen at all"; return 1; }
           }
           probe "anon" "" || FAIL=1
           if [ "${QA_MODE}" = "on" ]; then

@@ -65,7 +65,7 @@ describe("dashboard-auth-live-rls-tests.yml", () => {
   });
 
   it("runs the SQL only as a non-superuser ops_hub_app member, never a service key", () => {
-    expect(wf).toContain("pg_has_role(current_user, 'ops_hub_app', 'MEMBER')");
+    expect(wf).toContain("pg_has_role(current_user, 'ops_hub_app', 'USAGE')");
     expect(wf).toContain('[ "$ROLE" = "false,true" ]');
     expect(wf).not.toMatch(/service_role|SERVICE_ROLE|SUPABASE_SECRET/);
   });
@@ -75,7 +75,10 @@ describe("dashboard-auth-live-rls-tests.yml", () => {
   });
 
   it("treats anything but a denial from the Data API as a failure; QA-less runs are inconclusive", () => {
-    expect(wf).toContain("401|403|404) denied=$((denied+1)) ;;");
+    expect(wf).toContain("401/42501|403/42501|404/PGRST205) ;;");
+    expect(wf).toContain('[ "$DENIED42501" -gt 0 ]');
+    // The response body is read for its error code only, never printed.
+    expect(wf).not.toMatch(/cat \/tmp\/pgrst\.json|\.(message|details|hint)\b/);
     expect(wf).toContain("INCONCLUSIVE");
   });
 
