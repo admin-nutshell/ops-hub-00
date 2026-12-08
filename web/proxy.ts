@@ -7,7 +7,7 @@ import {
   securityHeadersFor,
   type HeaderKind,
 } from "../src/http/dashboardAuth";
-import { auditAuth, createAuthClient, validateSession } from "./lib/authCore";
+import { auditAuth, createAuthClient, revokeSession, validateSession } from "./lib/authCore";
 
 // ADR-0011 §1 — first of two fail-closed layers (Next 16 renamed
 // middleware.ts to proxy.ts; it runs in the Node.js runtime). The second
@@ -93,13 +93,17 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 
   if (session.expired) {
     // 7-day absolute max (ADR §3): revoke server-side (scope local), not just
-    // drop the cookie. signOut clears the cookies through the adapter above.
-    try {
-      await supabase.auth.signOut({ scope: "local" });
-    } catch {
-      // Still deny; the cookie deletion below is unconditional.
-    }
-    await auditAuth(cfg, "auth.session_expired_revoked", session.userId, { reason: "max_age" });
+    // drop the cookie. Deny and delete the cookies whatever the outcome; audit
+    // only what actually happened (a failed revocation is never "revoked").
+    // A refresh token the server kept stays useless here: this same check
+    // denies that session again on every later request.
+    const revoked = await revokeSession(supabase);
+    await auditAuth(
+      cfg,
+      revoked ? "auth.session_expired_revoked" : "auth.session_revoke_failed",
+      session.userId,
+      { reason: "max_age" }
+    );
     const res = deny();
     if (cfg.cookieName) {
       for (const c of request.cookies.getAll()) {

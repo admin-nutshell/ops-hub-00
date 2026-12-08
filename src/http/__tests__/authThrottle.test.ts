@@ -167,4 +167,58 @@ describe("AuthThrottle", () => {
     for (let i = 1; i < limits.sharedMaxFailures; i += 1) t.recordFailure(e, SHARED_BUCKET);
     expect(t.check(emailKey("other@x.y"), SHARED_BUCKET).allowed).toBe(false);
   });
+
+  describe("reserve/settle: concurrent attempts respect the caps (F3)", () => {
+    it("admits only the free failures left for one email while attempts are in flight", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      for (let i = 0; i < DEFAULT_LIMITS.emailFreeFailures - 2; i += 1)
+        t.recordFailure(e, "ip:1.1.1.1");
+      // 2 free failures left: a burst of 10 parallel attempts admits exactly 2.
+      const admitted = Array.from({ length: 10 }, (_, i) => t.reserve(e, `ip:2.2.2.${i}`)).filter(
+        (v) => v.allowed
+      ).length;
+      expect(admitted).toBe(2);
+    });
+
+    it("admits one attempt at a time once backoff has started", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      for (let i = 0; i < DEFAULT_LIMITS.emailFreeFailures; i += 1)
+        t.recordFailure(e, "ip:1.1.1.1");
+      c.advance(DEFAULT_LIMITS.emailMaxLockMs + 1);
+      expect(t.reserve(e, "ip:2.2.2.2").allowed).toBe(true);
+      expect(t.reserve(e, "ip:2.2.2.3").allowed).toBe(false);
+    });
+
+    it("never lets in-flight attempts push an IP bucket over its cap", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      const ip = "ip:203.0.113.9";
+      for (let i = 0; i < DEFAULT_LIMITS.ipMaxFailures - 1; i += 1)
+        t.recordFailure(emailKey(`old${i}@x.y`), ip);
+      const keys = Array.from({ length: 5 }, (_, i) => emailKey(`p${i}@x.y`));
+      const admitted = keys.filter((k) => t.reserve(k, ip).allowed);
+      expect(admitted).toHaveLength(1);
+      for (const k of admitted) t.settle(k, ip, "failure");
+      expect(t.check(emailKey("new@x.y"), ip).allowed).toBe(false);
+    });
+
+    it("settle: success clears the email, void counts nothing, and both release the slot", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      const ip = "ip:203.0.113.10";
+      for (let i = 0; i < DEFAULT_LIMITS.ipMaxFailures - 1; i += 1)
+        t.recordFailure(emailKey(`old${i}@x.y`), ip);
+      expect(t.reserve(e, ip).allowed).toBe(true);
+      expect(t.reserve(emailKey("z@x.y"), ip).allowed).toBe(false);
+      t.settle(e, ip, "void");
+      // The slot is free again and nothing was counted.
+      expect(t.reserve(emailKey("z@x.y"), ip).allowed).toBe(true);
+      t.settle(emailKey("z@x.y"), ip, "success");
+      expect(t.reserve(emailKey("z@x.y"), ip).allowed).toBe(true);
+      t.settle(emailKey("z@x.y"), ip, "failure");
+      expect(t.reserve(emailKey("y@x.y"), ip).allowed).toBe(false);
+    });
+  });
 });

@@ -198,7 +198,13 @@ export function buildRedirectTo(publicUrl: string, path: string): string {
 /** A request carrying an email-link token anywhere except /auth/confirm is redirected to a clean /login (ADR §3 C4). */
 export function hasStrayTokenHash(pathname: string, search: string): boolean {
   if (pathname.replace(/\/+$/, "") === "/auth/confirm") return false;
-  return /(?:^|[?&])token_hash=/i.test(search);
+  if (/(?:^|[?&])token_hash=/i.test(search)) return true;
+  // Also compare the DECODED keys, so `%74oken_hash` / `token%5Fhash` (which
+  // a server decodes to `token_hash`) cannot slip past the raw-text test.
+  for (const key of new URLSearchParams(search).keys()) {
+    if (key.trim().toLowerCase() === "token_hash") return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +350,7 @@ export function isTrustedAuthOrigin(
 export type ProxyPreDecision =
   /** Hand the request on untouched. No client, no network, no cookie. */
   | { kind: "passthrough" }
-  /** Serve a public auth page, with no-store / no-referrer headers. */
+  /** Serve a public auth page, with no-store / same-origin headers (securityHeadersFor). */
   | { kind: "auth-page" }
   /** Auth page requested but DASHBOARD_PUBLIC_URL is not set for this app. */
   | { kind: "not-found" }

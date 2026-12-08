@@ -10011,4 +10011,10 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   provision-ops-dashboard-prod.yml pre-flight (exactly one DASHBOARD_AUTH row) before any
   prod dispatch. Moved to 4b: atomic reserve() + concurrency test (F3), break-glass
   runbook (F4), hydrated /auth/confirm action (F5).
+2026-12-07 [Tech Lead] CodeRabbit (91ca988) fixes applied in 4a: atomic reserve()/settle()
+  brought forward from 4b (F3) with concurrency tests; failed revocations audited as
+  sign_out_failed / session_revoke_failed (cookies cleared regardless, one retry);
+  decoded token_hash keys scrubbed; audit pool-creation failure contained; smoke stops
+  its child before a setup exit. Still in 4b: F4 break-glass runbook, hydrated
+  /auth/confirm.
 ```

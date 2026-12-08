@@ -130,6 +130,7 @@ async function waitUp() {
 }
 
 let failures = 0;
+let setupFailed = false;
 for (const [label, mode] of Object.entries(MODES)) {
   // Never test a server this script did not start (a leftover on the port).
   if (await listening()) {
@@ -144,7 +145,8 @@ for (const [label, mode] of Object.entries(MODES)) {
   try {
     if (!(await waitUp())) {
       console.error(`setup: server did not start for mode "${label}"`);
-      process.exit(2);
+      setupFailed = true;
+      break; // the finally below stops the child before we exit
     }
     for (const [req, [wantStatus, wantLoc, wantReferrer]] of Object.entries(mode.expect)) {
       const [method, path] = req.startsWith("POST ") ? ["POST", req.slice(5)] : ["GET", req];
@@ -173,6 +175,7 @@ for (const [label, mode] of Object.entries(MODES)) {
   }
 }
 
+if (setupFailed) process.exit(2);
 console.log(
   failures === 0 ? "smoke: all four modes as expected" : `smoke: ${failures} mismatch(es)`
 );

@@ -217,6 +217,22 @@ describe("hasStrayTokenHash", () => {
     expect(hasStrayTokenHash("/", "?x=token_hash")).toBe(false);
     expect(hasStrayTokenHash("/", "")).toBe(false);
   });
+  it("compares decoded keys, so a percent-encoded token_hash is caught too", () => {
+    expect(hasStrayTokenHash("/login", "?%74oken_hash=secret")).toBe(true);
+    expect(hasStrayTokenHash("/login", "?token%5Fhash=secret")).toBe(true);
+    expect(hasStrayTokenHash("/", "?a=1&%54OKEN%5FHASH=x")).toBe(true);
+    expect(hasStrayTokenHash("/settings", "?token%5fhash=x&type=recovery")).toBe(true);
+    expect(hasStrayTokenHash("/auth/confirm", "?%74oken_hash=abc")).toBe(false);
+    expect(hasStrayTokenHash("/", "?x=%74oken_hash")).toBe(false);
+  });
+  it("redirects an encoded token on /login to a clean /login (enforce and staging off)", () => {
+    for (const mode of ["enforce", "off"]) {
+      const cfg = resolveAuthConfig(enforceEnv({ DASHBOARD_AUTH: mode }));
+      expect(decideProxyPre(cfg, "/login", "?token%5Fhash=secret")).toEqual({
+        kind: "redirect-clean-login",
+      });
+    }
+  });
 });
 
 describe("session max age from the validated token's amr", () => {

@@ -178,6 +178,37 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
     expect(guarded).toBe(calls);
   });
 
+  it("revocation outcomes are audited as they happened, never assumed (CodeRabbit)", () => {
+    for (const f of ["proxy.ts", "lib/authActions.ts"]) {
+      const src = read(join(WEB, f));
+      // Every revoke goes through revokeSession(), which reports the server's answer.
+      expect(src, f).not.toMatch(/\.auth\.signOut\(/);
+      expect(src, f).toContain("revokeSession(supabase)");
+    }
+    expect(read(join(WEB, "proxy.ts"))).toMatch(
+      /revoked \? "auth\.session_expired_revoked" : "auth\.session_revoke_failed"/
+    );
+    expect(read(join(WEB, "lib", "authActions.ts"))).toMatch(
+      /revoked \? "auth\.sign_out" : "auth\.sign_out_failed"/
+    );
+  });
+
+  it("an audit pool that cannot be created never replaces the action's result", () => {
+    const src = read(join(WEB, "lib", "authCore.ts"));
+    const body = src.slice(src.indexOf("export async function auditAuth("));
+    expect(body).toMatch(/try \{\n\s+pool = authPool\(\);\n\s+\} catch \{/);
+    expect(body.slice(0, body.indexOf("export async function revokeSession"))).not.toMatch(
+      /writeAuthAudit\(\s*authPool\(\)/
+    );
+  });
+
+  it("sign-in admits attempts with the atomic reserve() and always settles (F3)", () => {
+    const src = read(join(WEB, "lib", "authActions.ts"));
+    expect(src).toContain("if (!throttle.reserve(eKey, ipKey).allowed) {");
+    expect(src).not.toMatch(/throttle\.(check|recordFailure|recordSuccess)\(/);
+    expect(src).toMatch(/\} finally \{\n[^}]*throttle\.settle\(eKey, ipKey, attempt\.outcome\);/);
+  });
+
   it("requireMember returns { kind: 'off' } as its first decision, before any client or query", () => {
     const src = read(join(WEB, "lib", "auth.ts"));
     const body = src.slice(src.indexOf("export const requireMember = cache(async"));

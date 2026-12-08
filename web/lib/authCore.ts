@@ -116,8 +116,51 @@ export async function auditAuth(
   detail?: Record<string, unknown>
 ): Promise<void> {
   if (!cfg.projectId) return;
-  await writeAuthAudit(
-    authPool(),
-    buildAuthAuditRow({ projectId: cfg.projectId, action, userId, detail })
-  );
+  // Audit never replaces the caller's result: a pool that cannot even be
+  // created (e.g. OPS_HUB_APP_LOGIN_URL unset) is handled like any other
+  // audit write failure (writeAuthAudit already swallows query errors).
+  let pool: Pool;
+  try {
+    pool = authPool();
+  } catch {
+    console.error("[dashboard-auth] audit write failed: pool unavailable");
+    return;
+  }
+  await writeAuthAudit(pool, buildAuthAuditRow({ projectId: cfg.projectId, action, userId, detail }));
+}
+
+/**
+ * Revoke THIS session's refresh token server-side (scope local) and report
+ * whether the server confirmed it. `@supabase/auth-js` removes the session
+ * cookies BEFORE it calls the server, so the browser side is always signed
+ * out; only the server-side revocation can fail. A failure gets one retry
+ * with the access token captured beforehand (a second `signOut()` would be a
+ * no-op that reports success, since the local session is already gone).
+ * Callers audit the real outcome; a `false` is never recorded as revoked.
+ */
+export async function revokeSession(supabase: SupabaseClient): Promise<boolean> {
+  let accessToken: string | null = null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    accessToken = data.session?.access_token ?? null;
+  } catch {
+    accessToken = null;
+  }
+  try {
+    const { error } = await supabase.auth.signOut({ scope: "local" });
+    if (!error) return true;
+  } catch {
+    // fall through to the retry
+  }
+  if (!accessToken) return false;
+  try {
+    const { error } = await supabase.auth.admin.signOut(accessToken, "local");
+    if (!error) return true;
+    // 403/404 here mean the session or user no longer exists on the server,
+    // i.e. the first request did revoke it and only its answer was lost.
+    const status = (error as { status?: unknown }).status;
+    return status === 403 || status === 404;
+  } catch {
+    return false;
+  }
 }

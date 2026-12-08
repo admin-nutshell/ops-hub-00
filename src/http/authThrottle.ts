@@ -106,10 +106,20 @@ type IpState = { failures: number; windowStart: number };
 
 export type ThrottleVerdict = { allowed: true } | { allowed: false; retryAfterMs: number };
 
+/** How a reserved attempt ended (see `reserve` / `settle`). */
+export type AttemptOutcome = "failure" | "success" | "void";
+
+/** Retry hint when an attempt is refused only because others are still in flight. */
+const IN_FLIGHT_RETRY_MS = 1_000;
+
 export class AuthThrottle {
   private readonly emails = new Map<string, EmailState>();
   private readonly ips = new Map<string, IpState>();
   private readonly audited = new Map<string, number>();
+  // Attempts admitted by reserve() and not yet settled. Bounded by the number
+  // of concurrent requests, and every entry is removed when it reaches 0.
+  private readonly inFlightEmails = new Map<string, number>();
+  private readonly inFlightIps = new Map<string, number>();
 
   constructor(
     private readonly limits: ThrottleLimits = DEFAULT_LIMITS,
@@ -130,6 +140,55 @@ export class AuthThrottle {
       }
     }
     return { allowed: true };
+  }
+
+  /**
+   * Atomic admission for one sign-in attempt (CodeRabbit / Fable F3). Unlike
+   * `check()`, attempts that are still in flight count against the caps, so
+   * concurrent requests cannot all pass before any failure is recorded:
+   *  - per IP bucket: recorded failures + in-flight attempts stay under the cap;
+   *  - per email: in-flight attempts may not exceed the free failures left,
+   *    and once backoff has started only one attempt at a time is admitted.
+   * Node runs this synchronously, so check-and-count cannot interleave.
+   * Every admitted attempt MUST be settled exactly once with `settle()`.
+   */
+  reserve(eKey: string, ipKey: string): ThrottleVerdict {
+    const base = this.check(eKey, ipKey);
+    if (!base.allowed) return base;
+    const t = this.now();
+
+    const failures = this.emails.get(eKey)?.failures ?? 0;
+    const emailInFlight = this.inFlightEmails.get(eKey) ?? 0;
+    const emailRoom = Math.max(1, this.limits.emailFreeFailures - failures);
+    if (emailInFlight >= emailRoom) return { allowed: false, retryAfterMs: IN_FLIGHT_RETRY_MS };
+
+    const ip = this.ips.get(ipKey);
+    const ipFailures = ip && t - ip.windowStart < this.limits.ipWindowMs ? ip.failures : 0;
+    const ipInFlight = this.inFlightIps.get(ipKey) ?? 0;
+    const cap = ipKey === SHARED_BUCKET ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
+    if (ipFailures + ipInFlight >= cap) return { allowed: false, retryAfterMs: IN_FLIGHT_RETRY_MS };
+
+    this.inFlightEmails.set(eKey, emailInFlight + 1);
+    this.inFlightIps.set(ipKey, ipInFlight + 1);
+    return { allowed: true };
+  }
+
+  /**
+   * Settle an attempt admitted by `reserve()`: `failure` records a wrong
+   * password; `success` clears the email's backoff; `void` (the attempt could
+   * not be judged: Supabase unavailable, not a member, …) counts nothing.
+   */
+  settle(eKey: string, ipKey: string, outcome: AttemptOutcome): void {
+    AuthThrottle.decrement(this.inFlightEmails, eKey);
+    AuthThrottle.decrement(this.inFlightIps, ipKey);
+    if (outcome === "failure") this.recordFailure(eKey, ipKey);
+    else if (outcome === "success") this.recordSuccess(eKey);
+  }
+
+  private static decrement(map: Map<string, number>, key: string): void {
+    const n = (map.get(key) ?? 0) - 1;
+    if (n > 0) map.set(key, n);
+    else map.delete(key);
   }
 
   recordFailure(eKey: string, ipKey: string): void {

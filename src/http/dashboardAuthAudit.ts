@@ -22,7 +22,10 @@ export const AUTH_AUDIT_ACTIONS = [
   "auth.sign_in_denied",
   "auth.sign_in_throttled",
   "auth.sign_out",
+  "auth.sign_out_failed",
   "auth.session_expired_revoked",
+  // The server did not confirm a revocation (the cookies were still cleared).
+  "auth.session_revoke_failed",
 ] as const;
 
 export type AuthAuditAction = (typeof AUTH_AUDIT_ACTIONS)[number];

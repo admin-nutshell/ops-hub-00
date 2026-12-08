@@ -18,8 +18,10 @@ import {
   createAuthClient,
   getAuthConfig,
   requestCookieJar,
+  revokeSession,
   validateSession,
 } from "./auth";
+import type { AttemptOutcome } from "../../src/http/authThrottle";
 
 // ADR-0011 PR 4a — sign-in and sign-out Server Actions.
 //
@@ -63,13 +65,34 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
   const eKey = emailKey(input.value.email);
   const ipKey = clientIpKey(h.get("x-forwarded-for"), parseTrustXff(process.env.DASHBOARD_TRUST_XFF));
 
-  if (!throttle.check(eKey, ipKey).allowed) {
+  // reserve() counts this attempt before the Supabase call, so concurrent
+  // requests cannot all slip under the caps; settle() runs exactly once below.
+  if (!throttle.reserve(eKey, ipKey).allowed) {
     if (throttle.shouldAudit("throttled", ipKey)) {
       await auditAuth(cfg, "auth.sign_in_throttled", null, { reason: "rate_limited" });
     }
     return { error: THROTTLED };
   }
+  const attempt: { outcome: AttemptOutcome } = { outcome: "void" };
+  try {
+    return await attemptSignIn(cfg, input.value, next, (o) => (attempt.outcome = o));
+  } finally {
+    // Also runs when attemptSignIn redirects (redirect() throws).
+    throttle.settle(eKey, ipKey, attempt.outcome);
+    if (attempt.outcome === "failure" && throttle.shouldAudit("failed", ipKey)) {
+      await auditAuth(cfg, "auth.sign_in_failed", null, { reason: "invalid_credentials" });
+    }
+  }
+}
 
+async function attemptSignIn(
+  cfg: ReturnType<typeof getAuthConfig>,
+  creds: { email: string; password: string },
+  next: string,
+  setOutcome: (o: AttemptOutcome) => void
+): Promise<LoginState> {
+  const projectId = cfg.projectId;
+  if (!projectId) return { error: UNAVAILABLE }; // already checked by signIn; keeps the type narrow
   let supabase: ReturnType<typeof createAuthClient>;
   try {
     supabase = createAuthClient(cfg, await requestCookieJar());
@@ -81,8 +104,8 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
   let failure: "invalid_credentials" | "unavailable" | null = null;
   try {
     const { data, error } = await supabase.auth.signInWithPassword({
-      email: input.value.email,
-      password: input.value.password,
+      email: creds.email,
+      password: creds.password,
     });
     if (!error && data.user) userId = data.user.id;
     else failure = classifySignInError(error);
@@ -90,15 +113,11 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
     failure = "unavailable";
   }
 
-  // Supabase errors other than a wrong password (429, 5xx, network, …) are
-  // not counted as failures and not audited as invalid_credentials.
-  if (!userId && failure !== "invalid_credentials") return { error: UNAVAILABLE };
-
   if (!userId) {
-    throttle.recordFailure(eKey, ipKey);
-    if (throttle.shouldAudit("failed", ipKey)) {
-      await auditAuth(cfg, "auth.sign_in_failed", null, { reason: "invalid_credentials" });
-    }
+    // Supabase errors other than a wrong password (429, 5xx, network, …) are
+    // not counted as failures and not audited as invalid_credentials.
+    if (failure !== "invalid_credentials") return { error: UNAVAILABLE };
+    setOutcome("failure");
     return { error: GENERIC_FAIL };
   }
 
@@ -107,27 +126,37 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
     member = (
       await checkMembershipAndEnsureProfile(
         authPool(),
-        { projectId: cfg.projectId, userId },
+        { projectId, userId },
         { ensureProfile: true }
       )
     ).member;
   } catch {
     // The check itself failed (e.g. database down): deny, revoke the new
     // session, and record it as an error, NOT as "not a member".
-    await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
-    await auditAuth(cfg, "auth.sign_in_denied", userId, { reason: "membership_check_error" });
+    await denyAndRevoke(cfg, supabase, userId, "membership_check_error");
     return { error: UNAVAILABLE };
   }
   if (!member) {
     // Authenticated is not authorized: revoke the session we just created.
-    await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
-    await auditAuth(cfg, "auth.sign_in_denied", userId, { reason: "not_a_member" });
+    await denyAndRevoke(cfg, supabase, userId, "not_a_member");
     return { error: NO_ACCESS };
   }
 
-  throttle.recordSuccess(eKey);
+  setOutcome("success");
   await auditAuth(cfg, "auth.sign_in", userId, { mode: cfg.mode });
   redirect(next);
+}
+
+/** Revoke the just-created session and audit what actually happened. */
+async function denyAndRevoke(
+  cfg: ReturnType<typeof getAuthConfig>,
+  supabase: ReturnType<typeof createAuthClient>,
+  userId: string,
+  reason: "membership_check_error" | "not_a_member"
+): Promise<void> {
+  const revoked = await revokeSession(supabase);
+  await auditAuth(cfg, "auth.sign_in_denied", userId, { reason });
+  if (!revoked) await auditAuth(cfg, "auth.session_revoke_failed", userId, { reason });
 }
 
 export async function signOut(): Promise<void> {
@@ -142,7 +171,14 @@ export async function signOut(): Promise<void> {
   const s = await validateSession(supabase, cfg);
   // scope "local": revoke THIS session's refresh tokens server-side and clear
   // the cookies. "Sign out everywhere" (scope global) is PR 5's profile page.
-  await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
-  if (s) await auditAuth(cfg, "auth.sign_out", s.userId, { scope: "local" });
+  // The cookies are cleared even when the server does not confirm the
+  // revocation; that case is audited as a failure, never as a sign-out.
+  const revoked = await revokeSession(supabase);
+  if (s) {
+    await auditAuth(cfg, revoked ? "auth.sign_out" : "auth.sign_out_failed", s.userId, {
+      scope: "local",
+      ...(revoked ? {} : { reason: "revoke_failed" }),
+    });
+  }
   redirect("/login");
 }

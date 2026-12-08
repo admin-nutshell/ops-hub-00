@@ -3,6 +3,8 @@ import { checkMembershipAndEnsureProfile } from "../dashboardMembership";
 
 const PROJECT = "11111111-2222-3333-4444-555555555555";
 const USER = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+/** Sign-in is the only caller that writes the profile row (F8). */
+const SIGN_IN = { ensureProfile: true };
 
 function fakePool(memberRows: { role: string }[], opts: { failOn?: RegExp } = {}) {
   const calls: { sql: string; params?: unknown[] }[] = [];
@@ -24,7 +26,11 @@ describe("checkMembershipAndEnsureProfile", () => {
   it("sets both GUCs transaction-locally BEFORE reading, then creates the profile lazily", async () => {
     const { pool, client, calls } = fakePool([{ role: "owner" }]);
     expect(
-      await checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER })
+      await checkMembershipAndEnsureProfile(
+        pool as never,
+        { projectId: PROJECT, userId: USER },
+        SIGN_IN
+      )
     ).toEqual({
       member: true,
       role: "owner",
@@ -53,7 +59,11 @@ describe("checkMembershipAndEnsureProfile", () => {
   it("denies and never touches profiles when there is no active membership row (F11)", async () => {
     const { pool, calls } = fakePool([]);
     expect(
-      await checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER })
+      await checkMembershipAndEnsureProfile(
+        pool as never,
+        { projectId: PROJECT, userId: USER },
+        SIGN_IN
+      )
     ).toEqual({
       member: false,
     });
@@ -63,7 +73,11 @@ describe("checkMembershipAndEnsureProfile", () => {
 
   it("releases the client on the non-member path (no pool leak)", async () => {
     const { pool, client } = fakePool([]);
-    await checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER });
+    await checkMembershipAndEnsureProfile(
+      pool as never,
+      { projectId: PROJECT, userId: USER },
+      SIGN_IN
+    );
     expect(client.release).toHaveBeenCalledOnce();
     expect(client.release).toHaveBeenCalledWith();
   });
@@ -85,8 +99,13 @@ describe("checkMembershipAndEnsureProfile", () => {
   it("denies when more than one row comes back (never guess)", async () => {
     const { pool } = fakePool([{ role: "owner" }, { role: "owner" }]);
     expect(
-      (await checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER }))
-        .member
+      (
+        await checkMembershipAndEnsureProfile(
+          pool as never,
+          { projectId: PROJECT, userId: USER },
+          SIGN_IN
+        )
+      ).member
     ).toBe(false);
   });
 
@@ -98,7 +117,7 @@ describe("checkMembershipAndEnsureProfile", () => {
   ])("refuses %s without opening a connection", async (_l, projectId, userId) => {
     const { pool } = fakePool([{ role: "owner" }]);
     expect(
-      (await checkMembershipAndEnsureProfile(pool as never, { projectId, userId })).member
+      (await checkMembershipAndEnsureProfile(pool as never, { projectId, userId }, SIGN_IN)).member
     ).toBe(false);
     expect(pool.connect).not.toHaveBeenCalled();
   });
@@ -108,7 +127,7 @@ describe("checkMembershipAndEnsureProfile", () => {
       failOn: /FROM dashboard_members/,
     });
     await expect(
-      checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER })
+      checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER }, SIGN_IN)
     ).rejects.toThrow("boom");
     expect(calls.at(-1)?.sql).toBe("ROLLBACK");
     expect(client.release).toHaveBeenCalledOnce();
@@ -120,7 +139,7 @@ describe("checkMembershipAndEnsureProfile", () => {
       failOn: /FROM dashboard_members|ROLLBACK/,
     });
     await expect(
-      checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER })
+      checkMembershipAndEnsureProfile(pool as never, { projectId: PROJECT, userId: USER }, SIGN_IN)
     ).rejects.toThrow("boom");
     expect(client.release).toHaveBeenCalledOnce();
     expect(client.release.mock.calls[0][0]).toBeInstanceOf(Error);

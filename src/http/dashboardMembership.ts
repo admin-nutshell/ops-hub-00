@@ -30,7 +30,8 @@ export type MembershipResult = { member: true; role: string } | { member: false 
 export async function checkMembershipAndEnsureProfile(
   pool: Pool,
   scope: { projectId: string; userId: string },
-  opts: { ensureProfile: boolean } = { ensureProfile: true }
+  // Required (no default): every caller states whether it may write.
+  opts: { ensureProfile: boolean }
 ): Promise<MembershipResult> {
   // Fail closed on anything that is not a uuid: never let a malformed value
   // reach set_config (where '' would mean "unset" and deny anyway, but be explicit).
