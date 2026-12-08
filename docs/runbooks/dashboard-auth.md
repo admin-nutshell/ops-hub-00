@@ -45,6 +45,7 @@ On the Coolify server, look at the proxy configuration (Coolify → Servers → 
    --accesslog.fields.names.RequestPath=drop
    --accesslog.fields.headers.defaultmode=drop
    ```
+   Check the installed version's access-log docs: field and header filtering may apply only to the JSON log format (`--accesslog.format=json`); the default common log format may still write the full request line. Step C's count of 0 is the real gate; the configuration is only the means.
    `RequestPath` is the field that carries the query string (Traefik has no query-only redaction). `headers.defaultmode=drop` drops every request header field, `Referer` included; if some headers must be kept, set `defaultmode=keep` and add `--accesslog.fields.headers.names.Referer=drop` instead.
 
 Write down which option was used and the Traefik version.
@@ -69,7 +70,7 @@ Re-run Step C on the monthly checklist and after any Coolify or Traefik upgrade 
 ## 3. Supabase settings this sign-in depends on (founder, monthly checklist)
 
 In the Supabase dashboard (project `yocoljutbiizdbfraapx`) → Authentication:
-- **Sessions → Time-box user sessions = 7 days (168 h).** Decision recorded in ADR-0011 PR 4b notes (set by the founder 2026-12-08). This is what expires an idle session: after 7 days a session can no longer refresh even if nobody used it. The app's own 7-day check stays as a second layer.
+- **Sessions → Time-box user sessions = 7 days (168 h).** Decision recorded in ADR-0011 PR 4b notes (set by the founder 2026-12-08). This is an absolute lifetime counted from sign-in, not the separate "Inactivity timeout" setting: any session older than 7 days can no longer refresh, used or not, so an idle session dies too. The app's own 7-day check stays as a second layer.
 - Sign-ups disabled, only the email provider on, anonymous sign-ins off (also checked by the scheduled `/auth/v1/settings` workflow from PR 3).
 - Redirect URLs and email templates as in ADR-0011 §3 and §5.
 

@@ -10031,7 +10031,8 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   Traefik (query string + Referer) runbook docs/runbooks/dashboard-auth.md. 4b-ii = §8 live
   RLS tests (dispatch-only) + idle-session expiry test.
 2026-12-07 [Founder] Supabase "Time-box user sessions" is available on the plan: time-box =
-  7 days (168 h), set by the founder 2026-12-08, is the idle-expiry mechanism. pg_cron
+  7 days (168 h), set by the founder 2026-12-08 (scheduled, not yet verified), is the
+  idle-expiry mechanism (absolute lifetime from sign-in, so idle sessions die too). pg_cron
   fallback not built. App-side 7-day check kept as defence in depth. Setting added to the
   monthly checklist and to §6 step 5 (before the first invite). → ADR-0011 PR 4b notes
 ```
