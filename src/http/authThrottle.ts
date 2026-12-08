@@ -231,6 +231,14 @@ export class AuthThrottle {
     return true;
   }
 
+  /** For tests and diagnostics: attempts reserved and not yet settled. */
+  inFlight(): number {
+    let n = 0;
+    for (const v of this.inFlightEmails.values()) n += v;
+    for (const v of this.inFlightIps.values()) n += v;
+    return n;
+  }
+
   /** For tests and diagnostics: number of tracked keys. */
   size(): number {
     return this.emails.size + this.ips.size + this.audited.size;

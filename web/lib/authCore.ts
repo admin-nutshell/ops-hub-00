@@ -16,6 +16,7 @@ import {
   type CookieOpts,
 } from "../../src/http/dashboardAuth";
 import { AuthThrottle } from "../../src/http/authThrottle";
+import { revokeSessionStrict } from "../../src/http/dashboardRevoke";
 import {
   buildAuthAuditRow,
   writeAuthAudit,
@@ -70,7 +71,18 @@ export function createAuthClient(cfg: AuthConfig, jar: CookieAdapter): SupabaseC
       },
     },
     auth: { debug: false },
+    // Every Supabase call gives up after 10 s, so a hung request cannot hold a
+    // throttle slot (reserve()) or a proxy request indefinitely (Fable F2).
+    global: { fetch: fetchWithTimeout },
   });
+}
+
+const SUPABASE_TIMEOUT_MS = 10_000;
+
+function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const timeout = AbortSignal.timeout(SUPABASE_TIMEOUT_MS);
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  return fetch(input, { ...init, signal });
 }
 
 export type ValidatedSession = {
@@ -123,44 +135,46 @@ export async function auditAuth(
   try {
     pool = authPool();
   } catch {
-    console.error("[dashboard-auth] audit write failed: pool unavailable");
+    // `action` is one of the fixed AUTH_AUDIT_ACTIONS values, never user input.
+    console.error("[dashboard-auth] audit write failed (" + action + "): pool unavailable");
     return;
   }
   await writeAuthAudit(pool, buildAuthAuditRow({ projectId: cfg.projectId, action, userId, detail }));
 }
 
+/** Delete every auth cookie (and chunk) of this app through the jar. No network. */
+export function clearAuthCookies(cfg: AuthConfig, jar: CookieAdapter): void {
+  if (!cfg.cookieName) return;
+  for (const c of jar.getAll()) {
+    if (!isAuthCookieName(c.name, cfg.cookieName)) continue;
+    jar.set(c.name, "", hardenCookieOptions({ maxAge: 0 }, cfg.maxAgeSeconds));
+  }
+}
+
 /**
- * Revoke THIS session's refresh token server-side (scope local) and report
- * whether the server confirmed it. `@supabase/auth-js` removes the session
- * cookies BEFORE it calls the server, so the browser side is always signed
- * out; only the server-side revocation can fail. A failure gets one retry
- * with the access token captured beforehand (a second `signOut()` would be a
- * no-op that reports success, since the local session is already gone).
- * Callers audit the real outcome; a `false` is never recorded as revoked.
+ * Revoke THIS session's refresh token server-side (scope local) and return
+ * true ONLY when GoTrue confirmed it (see src/http/dashboardRevoke.ts). The
+ * call is `auth.admin.signOut(accessToken, "local")`: despite the namespace it
+ * is `POST /logout?scope=local` with the USER's access token as the bearer and
+ * the publishable key as `apikey` (auth-js 2.120 GoTrueAdminApi.signOut), so
+ * no service key is involved, and unlike `auth.signOut()` it returns every
+ * error instead of treating some as success. The cookies are then cleared
+ * locally through the jar, whatever the server said.
  */
-export async function revokeSession(supabase: SupabaseClient): Promise<boolean> {
-  let accessToken: string | null = null;
-  try {
-    const { data } = await supabase.auth.getSession();
-    accessToken = data.session?.access_token ?? null;
-  } catch {
-    accessToken = null;
-  }
-  try {
-    const { error } = await supabase.auth.signOut({ scope: "local" });
-    if (!error) return true;
-  } catch {
-    // fall through to the retry
-  }
-  if (!accessToken) return false;
-  try {
-    const { error } = await supabase.auth.admin.signOut(accessToken, "local");
-    if (!error) return true;
-    // 403/404 here mean the session or user no longer exists on the server,
-    // i.e. the first request did revoke it and only its answer was lost.
-    const status = (error as { status?: unknown }).status;
-    return status === 403 || status === 404;
-  } catch {
-    return false;
-  }
+export async function revokeSession(
+  supabase: SupabaseClient,
+  cfg: AuthConfig,
+  jar: CookieAdapter
+): Promise<boolean> {
+  return revokeSessionStrict({
+    getAccessToken: async () => {
+      const { data } = await supabase.auth.getSession();
+      return data.session?.access_token ?? null;
+    },
+    revoke: async (token) => {
+      const { error } = await supabase.auth.admin.signOut(token, "local");
+      return { error: error ? { status: error.status, code: error.code } : null };
+    },
+    clearLocal: () => clearAuthCookies(cfg, jar),
+  });
 }

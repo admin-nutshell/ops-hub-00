@@ -10017,4 +10017,9 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   decoded token_hash keys scrubbed; audit pool-creation failure contained; smoke stops
   its child before a setup exit. Still in 4b: F4 break-glass runbook, hydrated
   /auth/confirm.
+2026-12-07 [Tech Lead] CodeRabbit re-review + Fable delta of 19cd4a4: revocation is
+  true only on a GoTrue confirmation (no error, session_not_found, user_not_found), via a
+  pure, unit-tested revokeSessionStrict(); cookies cleared locally regardless; anonymous
+  sign_out_failed audit when there is no validated session; 10 s timeout on every
+  Supabase call; extra throttle tests (shared bucket, stray settle).
 ```

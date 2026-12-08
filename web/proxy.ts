@@ -7,7 +7,13 @@ import {
   securityHeadersFor,
   type HeaderKind,
 } from "../src/http/dashboardAuth";
-import { auditAuth, createAuthClient, revokeSession, validateSession } from "./lib/authCore";
+import {
+  auditAuth,
+  createAuthClient,
+  revokeSession,
+  validateSession,
+  type CookieAdapter,
+} from "./lib/authCore";
 
 // ADR-0011 §1 — first of two fail-closed layers (Next 16 renamed
 // middleware.ts to proxy.ts; it runs in the Node.js runtime). The second
@@ -59,20 +65,21 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   // request, so Server Components see fresh tokens, and the response).
   let response = NextResponse.next({ request });
   let supabase: ReturnType<typeof createAuthClient>;
+  const jar: CookieAdapter = {
+    getAll: () => request.cookies.getAll().map((c) => ({ name: c.name, value: c.value })),
+    set: (name, value, options) => {
+      request.cookies.set(name, value);
+      // Re-create the response so it forwards the updated request cookies,
+      // carrying over every Set-Cookie already added (a session is several
+      // chunked cookies; dropping one would corrupt it).
+      const already = response.cookies.getAll();
+      response = NextResponse.next({ request });
+      for (const c of already) response.cookies.set(c);
+      response.cookies.set(name, value, options);
+    },
+  };
   try {
-    supabase = createAuthClient(cfg, {
-      getAll: () => request.cookies.getAll().map((c) => ({ name: c.name, value: c.value })),
-      set: (name, value, options) => {
-        request.cookies.set(name, value);
-        // Re-create the response so it forwards the updated request cookies,
-        // carrying over every Set-Cookie already added (a session is several
-        // chunked cookies; dropping one would corrupt it).
-        const already = response.cookies.getAll();
-        response = NextResponse.next({ request });
-        for (const c of already) response.cookies.set(c);
-        response.cookies.set(name, value, options);
-      },
-    });
+    supabase = createAuthClient(cfg, jar);
   } catch {
     // A client that cannot be built (bad URL/key shape) is a 503, never an
     // unhandled 500 and never a pass.
@@ -97,7 +104,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     // only what actually happened (a failed revocation is never "revoked").
     // A refresh token the server kept stays useless here: this same check
     // denies that session again on every later request.
-    const revoked = await revokeSession(supabase);
+    const revoked = await revokeSession(supabase, cfg, jar);
     await auditAuth(
       cfg,
       revoked ? "auth.session_expired_revoked" : "auth.session_revoke_failed",

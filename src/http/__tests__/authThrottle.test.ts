@@ -169,6 +169,32 @@ describe("AuthThrottle", () => {
   });
 
   describe("reserve/settle: concurrent attempts respect the caps (F3)", () => {
+    it("the shared bucket's larger cap also counts in-flight attempts", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      for (let i = 0; i < DEFAULT_LIMITS.sharedMaxFailures - 3; i += 1)
+        t.recordFailure(emailKey(`old${i}@x.y`), SHARED_BUCKET);
+      const admitted = Array.from({ length: 10 }, (_, i) =>
+        t.reserve(emailKey(`p${i}@x.y`), SHARED_BUCKET)
+      ).filter((v) => v.allowed).length;
+      expect(admitted).toBe(3);
+      expect(t.inFlight()).toBe(6); // 3 email slots + 3 IP slots
+    });
+
+    it("a refused reserve followed by a stray settle leaves the counts at 0", () => {
+      const c = clock();
+      const t = new AuthThrottle(DEFAULT_LIMITS, c.now);
+      const ip = "ip:198.51.100.7";
+      for (let i = 0; i < DEFAULT_LIMITS.ipMaxFailures; i += 1)
+        t.recordFailure(emailKey(`old${i}@x.y`), ip);
+      expect(t.reserve(e, ip).allowed).toBe(false);
+      t.settle(e, ip, "void");
+      t.settle(e, ip, "void");
+      expect(t.inFlight()).toBe(0);
+      // And no negative count lets an extra attempt in later.
+      expect(t.reserve(emailKey("new@x.y"), ip).allowed).toBe(false);
+    });
+
     it("admits only the free failures left for one email while attempts are in flight", () => {
       const c = clock();
       const t = new AuthThrottle(DEFAULT_LIMITS, c.now);

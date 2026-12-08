@@ -20,6 +20,7 @@ import {
   requestCookieJar,
   revokeSession,
   validateSession,
+  type CookieAdapter,
 } from "./auth";
 import type { AttemptOutcome } from "../../src/http/authThrottle";
 
@@ -94,8 +95,10 @@ async function attemptSignIn(
   const projectId = cfg.projectId;
   if (!projectId) return { error: UNAVAILABLE }; // already checked by signIn; keeps the type narrow
   let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
   try {
-    supabase = createAuthClient(cfg, await requestCookieJar());
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
   } catch {
     return { error: UNAVAILABLE };
   }
@@ -133,12 +136,12 @@ async function attemptSignIn(
   } catch {
     // The check itself failed (e.g. database down): deny, revoke the new
     // session, and record it as an error, NOT as "not a member".
-    await denyAndRevoke(cfg, supabase, userId, "membership_check_error");
+    await denyAndRevoke(cfg, supabase, jar, userId, "membership_check_error");
     return { error: UNAVAILABLE };
   }
   if (!member) {
     // Authenticated is not authorized: revoke the session we just created.
-    await denyAndRevoke(cfg, supabase, userId, "not_a_member");
+    await denyAndRevoke(cfg, supabase, jar, userId, "not_a_member");
     return { error: NO_ACCESS };
   }
 
@@ -151,10 +154,11 @@ async function attemptSignIn(
 async function denyAndRevoke(
   cfg: ReturnType<typeof getAuthConfig>,
   supabase: ReturnType<typeof createAuthClient>,
+  jar: CookieAdapter,
   userId: string,
   reason: "membership_check_error" | "not_a_member"
 ): Promise<void> {
-  const revoked = await revokeSession(supabase);
+  const revoked = await revokeSession(supabase, cfg, jar);
   await auditAuth(cfg, "auth.sign_in_denied", userId, { reason });
   if (!revoked) await auditAuth(cfg, "auth.session_revoke_failed", userId, { reason });
 }
@@ -163,8 +167,10 @@ export async function signOut(): Promise<void> {
   const cfg = getAuthConfig();
   if (!authPagesAvailable(cfg) || !(await originOk())) redirect("/login");
   let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
   try {
-    supabase = createAuthClient(cfg, await requestCookieJar());
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
   } catch {
     redirect("/login");
   }
@@ -173,11 +179,18 @@ export async function signOut(): Promise<void> {
   // the cookies. "Sign out everywhere" (scope global) is PR 5's profile page.
   // The cookies are cleared even when the server does not confirm the
   // revocation; that case is audited as a failure, never as a sign-out.
-  const revoked = await revokeSession(supabase);
+  const revoked = await revokeSession(supabase, cfg, jar);
   if (s) {
     await auditAuth(cfg, revoked ? "auth.sign_out" : "auth.sign_out_failed", s.userId, {
       scope: "local",
       ...(revoked ? {} : { reason: "revoke_failed" }),
+    });
+  } else if (!revoked && authThrottle().shouldAudit("anon", "sign_out_failed")) {
+    // No validated session (so no user to name) and nothing confirmed revoked:
+    // still recorded, as anonymous, once per throttle window.
+    await auditAuth(cfg, "auth.sign_out_failed", null, {
+      scope: "local",
+      reason: "no_valid_session",
     });
   }
   redirect("/login");

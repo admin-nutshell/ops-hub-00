@@ -173,9 +173,29 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
     expect(proxy).toMatch(/\} catch \{\n[^}]*return unavailable\(pathname\);/);
     const actions = read(join(WEB, "lib", "authActions.ts"));
     const calls = [...actions.matchAll(/createAuthClient\(/g)].length;
-    const guarded = [...actions.matchAll(/try \{\n\s+supabase = createAuthClient\(/g)].length;
+    const guarded = [
+      ...actions.matchAll(
+        /try \{\n(\s+jar = await requestCookieJar\(\);\n)?\s+supabase = createAuthClient\(/g
+      ),
+    ].length;
     expect(calls).toBeGreaterThanOrEqual(2);
     expect(guarded).toBe(calls);
+  });
+
+  it("every Supabase call has a 10 s timeout (Fable F2 on 19cd4a4)", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    expect(core).toContain("global: { fetch: fetchWithTimeout },");
+    expect(core).toContain("const SUPABASE_TIMEOUT_MS = 10_000;");
+    expect(core).toContain("AbortSignal.timeout(SUPABASE_TIMEOUT_MS)");
+  });
+
+  it("revocation uses the strictly classified server call, never auth.signOut()", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    const body = core.slice(core.indexOf("export async function revokeSession("));
+    expect(body).toContain("return revokeSessionStrict({");
+    expect(body).toContain('supabase.auth.admin.signOut(token, "local")');
+    expect(body).toContain("clearLocal: () => clearAuthCookies(cfg, jar),");
+    expect(core).not.toMatch(/\.auth\.signOut\(/);
   });
 
   it("revocation outcomes are audited as they happened, never assumed (CodeRabbit)", () => {
@@ -183,7 +203,7 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
       const src = read(join(WEB, f));
       // Every revoke goes through revokeSession(), which reports the server's answer.
       expect(src, f).not.toMatch(/\.auth\.signOut\(/);
-      expect(src, f).toContain("revokeSession(supabase)");
+      expect(src, f).toContain("revokeSession(supabase, cfg, jar)");
     }
     expect(read(join(WEB, "proxy.ts"))).toMatch(
       /revoked \? "auth\.session_expired_revoked" : "auth\.session_revoke_failed"/
@@ -288,6 +308,7 @@ describe("server-side only (ADR §1)", () => {
       "authThrottle",
       "dashboardAuthAudit",
       "dashboardMembership",
+      "dashboardRevoke",
     ]) {
       expect(ts).toContain(`"../src/http/${f}.ts"`);
     }
