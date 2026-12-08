@@ -421,7 +421,7 @@ export function validateLoginInput(
 // Response headers for proxy-handled responses
 // ---------------------------------------------------------------------------
 
-export type HeaderKind = "auth-page" | "redirect";
+export type HeaderKind = "auth-page" | "confirm-page" | "redirect";
 
 /**
  * `Cache-Control: no-store` on every proxy-handled auth response.
@@ -431,36 +431,69 @@ export type HeaderKind = "auth-page" | "redirect";
  *    POST with `Origin: null` (Fetch spec, "append a request Origin header"),
  *    so the Server Action origin check and isTrustedAuthOrigin would refuse
  *    every sign-in. `same-origin` still sends no Referer to any other site.
+ *  - `confirm-page` (`/auth/confirm`, whose URL carries `token_hash`) →
+ *    `strict-origin`: the hydrated "Continue" POST keeps a real `Origin`, and
+ *    any Referer that ever leaves the page is the bare origin, never the path
+ *    or the query (so never the token).
  *  - `redirect` (token scrub, login redirect, 401/503) → `no-referrer`.
- * PR 4b note: /auth/confirm carries `token_hash` in its URL, so its
- * "Continue" must be a hydrated Server Action (a same-origin POST); the
- * token must never ride a Referer to another origin.
  */
 export function securityHeadersFor(kind: HeaderKind): Record<string, string> {
-  return {
-    "Cache-Control": "no-store",
-    "Referrer-Policy": kind === "auth-page" ? "same-origin" : "no-referrer",
-  };
+  const policy =
+    kind === "auth-page"
+      ? "same-origin"
+      : kind === "confirm-page"
+        ? "strict-origin"
+        : "no-referrer";
+  return { "Cache-Control": "no-store", "Referrer-Policy": policy };
+}
+
+/** Which header set a public auth page gets. */
+export function headerKindForAuthPath(pathname: string): HeaderKind {
+  return pathname.replace(/\/+$/, "") === "/auth/confirm" ? "confirm-page" : "auth-page";
 }
 
 // ---------------------------------------------------------------------------
 // Sign-in error classification (what counts as a throttled failure)
 // ---------------------------------------------------------------------------
 
+export type SignInErrorClass = "invalid_credentials" | "rejected" | "unavailable";
+
 /**
- * Only a genuine wrong-password answer counts as a failure for the throttle
- * and is audited as `invalid_credentials`: HTTP 400 with GoTrue's
- * `invalid_credentials` code (auth-js maps `error_code` → `code`). Older
- * servers that send no code are matched on the fixed GoTrue message, so the
- * throttle can never be silently disabled by a missing code. Everything else
- * (429, 5xx, network, unconfirmed email, …) is `unavailable`: shown as "not
- * available", not counted, not audited as a bad password.
+ * Three classes (Fable, PR 4b):
+ *  - `invalid_credentials`: HTTP 400 with GoTrue's `invalid_credentials` code
+ *    (auth-js maps `error_code` → `code`), or, with no code, GoTrue's fixed
+ *    "Invalid login credentials" message. Counted by the throttle, audited
+ *    as `invalid_credentials`, shown the generic "incorrect" message.
+ *  - `rejected`: any other 4xx except 429 (e.g. `email_not_confirmed`,
+ *    `user_banned`, `validation_failed`). The server judged THIS attempt, so
+ *    it is counted and audited (reason `rejected`) and shown the same generic
+ *    message, which also avoids telling an attacker which accounts exist.
+ *  - `unavailable`: 429, 5xx, no status (network), anything unrecognised.
+ *    Not counted, not audited as a failure, shown "not available".
  */
-export function classifySignInError(err: unknown): "invalid_credentials" | "unavailable" {
+export function classifySignInError(err: unknown): SignInErrorClass {
   if (!err || typeof err !== "object") return "unavailable";
   const { status, code, message } = err as { status?: unknown; code?: unknown; message?: unknown };
-  if (status !== 400) return "unavailable";
-  if (code === "invalid_credentials") return "invalid_credentials";
-  if (code === undefined && message === "Invalid login credentials") return "invalid_credentials";
+  if (typeof status !== "number") return "unavailable";
+  if (status === 400 && code === "invalid_credentials") return "invalid_credentials";
+  if (status === 400 && code === undefined && message === "Invalid login credentials") {
+    return "invalid_credentials";
+  }
+  if (status >= 400 && status < 500 && status !== 429) return "rejected";
   return "unavailable";
+}
+
+/**
+ * Fields safe to log for an `unavailable` sign-in error: the HTTP status and
+ * GoTrue's error code only, each shape-checked; never the message (it can
+ * echo input), never the email.
+ */
+export function signInErrorLogFields(err: unknown): { status: string; code: string } {
+  const e = err && typeof err === "object" ? (err as { status?: unknown; code?: unknown }) : {};
+  const status =
+    typeof e.status === "number" && Number.isInteger(e.status) && e.status >= 0 && e.status < 1000
+      ? String(e.status)
+      : "-";
+  const code = typeof e.code === "string" && /^[a-z0-9_]{1,64}$/.test(e.code) ? e.code : "-";
+  return { status, code };
 }

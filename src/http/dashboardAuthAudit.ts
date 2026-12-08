@@ -26,6 +26,12 @@ export const AUTH_AUDIT_ACTIONS = [
   "auth.session_expired_revoked",
   // The server did not confirm a revocation (the cookies were still cleared).
   "auth.session_revoke_failed",
+  // PR 4b: email links and set-password.
+  "auth.email_link_verified",
+  "auth.email_link_failed",
+  "auth.set_password_refused",
+  "auth.invite_password_set",
+  "auth.password_reset_completed",
 ] as const;
 
 export type AuthAuditAction = (typeof AUTH_AUDIT_ACTIONS)[number];

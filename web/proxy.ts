@@ -3,6 +3,7 @@ import {
   resolveAuthConfig,
   decideProxyPre,
   isApiPath,
+  headerKindForAuthPath,
   loginRedirectPath,
   securityHeadersFor,
   type HeaderKind,
@@ -56,7 +57,8 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     case "unavailable":
       return unavailable(pathname);
     case "auth-page":
-      return withHeaders(NextResponse.next(), "auth-page");
+      // /auth/confirm gets strict-origin, the other auth pages same-origin.
+      return withHeaders(NextResponse.next(), headerKindForAuthPath(pathname));
     case "check-session":
       break;
   }
@@ -111,15 +113,10 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
       session.userId,
       { reason: "max_age" }
     );
-    const res = deny();
-    if (cfg.cookieName) {
-      for (const c of request.cookies.getAll()) {
-        if (c.name === cfg.cookieName || c.name.startsWith(`${cfg.cookieName}.`)) {
-          res.cookies.set(c.name, "", { path: "/", maxAge: 0, secure: true, httpOnly: true, sameSite: "lax" });
-        }
-      }
-    }
-    return res;
+    // revokeSession() always clears every auth cookie through `jar` (into
+    // `response`), and deny() copies those deletions onto the redirect/401,
+    // so no second deletion loop is needed here (Fable fast-follow (d)).
+    return deny();
   }
 
   return response;

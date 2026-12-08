@@ -3,6 +3,7 @@ import {
   buildRedirectTo,
   classifySignInError,
   cookieNameFor,
+  headerKindForAuthPath,
   decideProxyPre,
   decodeJwtPayloadUnverified,
   hardenCookieOptions,
@@ -19,6 +20,7 @@ import {
   safeNextPath,
   securityHeadersFor,
   sessionStartFromAmr,
+  signInErrorLogFields,
   validateLoginInput,
   type AuthConfig,
 } from "../dashboardAuth";
@@ -461,6 +463,17 @@ describe("securityHeadersFor (F5)", () => {
       "Referrer-Policy": "same-origin",
     });
   });
+  it("/auth/confirm uses strict-origin (its URL carries token_hash)", () => {
+    expect(securityHeadersFor("confirm-page")).toEqual({
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "strict-origin",
+    });
+    expect(headerKindForAuthPath("/auth/confirm")).toBe("confirm-page");
+    expect(headerKindForAuthPath("/auth/confirm/")).toBe("confirm-page");
+    for (const p of ["/login", "/auth/set-password", "/forgot-password"]) {
+      expect(headerKindForAuthPath(p)).toBe("auth-page");
+    }
+  });
   it("redirects and errors send no referrer at all", () => {
     expect(securityHeadersFor("redirect")).toEqual({
       "Cache-Control": "no-store",
@@ -469,8 +482,8 @@ describe("securityHeadersFor (F5)", () => {
   });
 });
 
-describe("classifySignInError (F6)", () => {
-  it("counts only a 400 invalid_credentials as a password failure", () => {
+describe("classifySignInError (three classes, PR 4b)", () => {
+  it("a 400 invalid_credentials is a password failure", () => {
     expect(classifySignInError({ status: 400, code: "invalid_credentials", message: "x" })).toBe(
       "invalid_credentials"
     );
@@ -480,19 +493,42 @@ describe("classifySignInError (F6)", () => {
     );
   });
   it.each([
-    ["rate limited", { status: 429, code: "over_request_rate_limit" }],
-    ["server error", { status: 500, code: "unexpected_failure" }],
-    ["network (no status)", { message: "fetch failed" }],
     ["unconfirmed email", { status: 400, code: "email_not_confirmed" }],
     [
       "400 with another code",
       { status: 400, code: "validation_failed", message: "Invalid login credentials" },
     ],
-    ["invalid_credentials with the wrong status", { status: 401, code: "invalid_credentials" }],
+    ["invalid_credentials with a 401", { status: 401, code: "invalid_credentials" }],
+    ["banned user", { status: 403, code: "user_banned" }],
+    ["422", { status: 422, code: "weak_password" }],
+  ])("%s is `rejected`: counted and audited, shown the generic message", (_l, err) => {
+    expect(classifySignInError(err)).toBe("rejected");
+  });
+  it.each([
+    ["rate limited", { status: 429, code: "over_request_rate_limit" }],
+    ["server error", { status: 500, code: "unexpected_failure" }],
+    ["gateway", { status: 502 }],
+    ["network (no status)", { message: "fetch failed" }],
     ["string status", { status: "400", code: "invalid_credentials" }],
+    ["3xx", { status: 302 }],
     ["null", null],
     ["a string", "Invalid login credentials"],
   ])("%s is unavailable, not a counted failure", (_l, err) => {
     expect(classifySignInError(err)).toBe("unavailable");
+  });
+});
+
+describe("signInErrorLogFields", () => {
+  it("logs only a shape-checked status and GoTrue code, never the message", () => {
+    expect(
+      signInErrorLogFields({ status: 503, code: "unexpected_failure", message: "a@b.c secret" })
+    ).toEqual({ status: "503", code: "unexpected_failure" });
+    expect(signInErrorLogFields({ status: "x", code: "has space" })).toEqual({
+      status: "-",
+      code: "-",
+    });
+    expect(signInErrorLogFields(new Error("boom a@b.c"))).toEqual({ status: "-", code: "-" });
+    expect(signInErrorLogFields(null)).toEqual({ status: "-", code: "-" });
+    expect(JSON.stringify(signInErrorLogFields({ status: 500, code: "A@B" }))).not.toContain("@");
   });
 });

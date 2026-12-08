@@ -84,6 +84,8 @@ describe("route coverage: gated or explicitly public", () => {
       const r = rel(p);
       if (r.startsWith("(auth)/")) {
         expect(PUBLIC_AUTH_PATHS).toContain(urlPathOf(p));
+        // Auth pages read cookies/tokens per request: never pre-rendered.
+        expect(read(p)).toContain('export const dynamic = "force-dynamic";');
       } else {
         expect(r.startsWith("(protected)/")).toBe(true);
         // Page-level gate too (a layout is not guaranteed to re-run on every navigation).
@@ -117,9 +119,20 @@ describe("route coverage: gated or explicitly public", () => {
     (_r, p) => {
       const src = read(p);
       expect(src).toMatch(/from "(\.\.\/)+lib\/writeQueries"/);
-      // Import allowlist (F7): nothing else can reach a database or a client.
-      const imports = [...src.matchAll(/^import [^;]*? from "([^"]+)";?$/gm)].map((m) => m[1]);
+      // Import allowlist (F7, widened in PR 4b): every module specifier in the
+      // file, in either quote style, from `import … from`, a side-effect
+      // `import "x"`, or an `export … from` re-export.
+      const imports = [
+        ...src.matchAll(/\bfrom\s*["']([^"']+)["']/g),
+        ...src.matchAll(/\bimport\s*["']([^"']+)["']/g),
+      ].map((m) => m[1]);
+      // Every import / export-from statement must be one of those collected.
+      const statements = [
+        ...src.matchAll(/^\s*import\b/gm),
+        ...src.matchAll(/^\s*export\b[^;]*\bfrom\b/gm),
+      ].length;
       expect(imports.length).toBeGreaterThan(0);
+      expect(imports.length).toBe(statements);
       for (const spec of imports) {
         expect(
           spec === "next/server" || /^(\.\.\/)+lib\/(writeQueries|apiRoute)$/.test(spec),
@@ -163,7 +176,7 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
   it("auth pages get the auth-page headers (Referrer-Policy same-origin, F5)", () => {
     const src = read(join(WEB, "proxy.ts"));
     expect(src).toContain(
-      'case "auth-page":\n      return withHeaders(NextResponse.next(), "auth-page");'
+      'case "auth-page":\n      // /auth/confirm gets strict-origin, the other auth pages same-origin.\n      return withHeaders(NextResponse.next(), headerKindForAuthPath(pathname));'
     );
   });
 
@@ -259,6 +272,75 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
   });
 });
 
+describe("PR 4b: email links and set-password (N9)", () => {
+  const actions = () => read(join(WEB, "lib", "authActions.ts"));
+  const confirmPage = () => read(join(APP, "(auth)", "auth", "confirm", "page.tsx"));
+  const setPwPage = () => read(join(APP, "(auth)", "auth", "set-password", "page.tsx"));
+
+  it("GET /auth/confirm never consumes the token (no verifyOtp, no action call)", () => {
+    // Code only: the page's own comments name the action to explain the flow.
+    const src = confirmPage()
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//"))
+      .join("\n");
+    expect(src).not.toMatch(/verifyOtp|confirmEmailLink|createAuthClient|console\./);
+    // The only way in is the hydrated form.
+    const form = read(join(APP, "(auth)", "auth", "confirm", "ConfirmForm.tsx"));
+    expect(form.startsWith('"use client";')).toBe(true);
+    expect(form).toContain("useActionState(confirmEmailLink, initial)");
+  });
+
+  it("verifyOtp is only ever called with a validated invite/recovery input", () => {
+    const src = actions();
+    expect([...src.matchAll(/verifyOtp\(/g)]).toHaveLength(1);
+    const body = src.slice(src.indexOf("export async function confirmEmailLink("));
+    expect(body.indexOf("parseEmailLinkInput(")).toBeLessThan(body.indexOf("verifyOtp("));
+    expect(body.indexOf("await originOk()")).toBeLessThan(body.indexOf("verifyOtp("));
+    expect(body).toContain('redirect("/auth/set-password");');
+  });
+
+  it("the N9 gate runs on the page AND in the action, before updateUser", () => {
+    expect(setPwPage()).toContain("const gate = await setPasswordGate();");
+    const src = actions();
+    const body = src.slice(src.indexOf("export async function setPassword("));
+    expect(body.indexOf("await setPasswordGate()")).toBeGreaterThan(0);
+    expect(body.indexOf("await setPasswordGate()")).toBeLessThan(body.indexOf("updateUser("));
+    expect(body.indexOf("await originOk()")).toBeLessThan(body.indexOf("updateUser("));
+  });
+
+  it("after the password is set, membership is checked and the profile ensured", () => {
+    const body = actions().slice(actions().indexOf("export async function setPassword("));
+    expect(body).toMatch(
+      /checkMembershipAndEnsureProfile\([^;]*\{ projectId, userId: gate\.userId \},\s*\{ ensureProfile: true \}/
+    );
+    expect(body.indexOf("updateUser(")).toBeLessThan(
+      body.indexOf("checkMembershipAndEnsureProfile(")
+    );
+    expect(body).toContain('await denyAndRevoke(cfg, supabase, jar, gate.userId, "not_a_member");');
+  });
+
+  it("the N9 gate itself lives in server-only code, not in a callable Server Action", () => {
+    expect(actions()).not.toContain("export async function setPasswordGate");
+    const auth = read(join(WEB, "lib", "auth.ts"));
+    expect(auth.startsWith('import "server-only";')).toBe(true);
+    expect(auth).toContain("checkSetPasswordGate({");
+    // Every export of the "use server" file is an async function (or a type).
+    for (const m of actions().matchAll(/^export (\w+(?: \w+)?)/gm)) {
+      expect([
+        "async function",
+        "type LoginState",
+        "type ConfirmState",
+        "type SetPasswordState",
+      ]).toContain(m[1].startsWith("async") ? "async function" : `type ${m[1].split(" ")[1]}`);
+    }
+  });
+
+  it("the revoke adapter confirms an AuthSessionMissingError (Fable fast-follow (a))", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    expect(core).toContain("return { error: revokeErrorFrom(error) };");
+  });
+});
+
 describe("server-side only (ADR §1)", () => {
   it("has no browser Supabase client and no NEXT_PUBLIC_* Supabase config", () => {
     for (const p of webFiles) {
@@ -298,7 +380,20 @@ describe("server-side only (ADR §1)", () => {
     const returned = [...actions.matchAll(/return \{ error: ([^}]+) \}/g)].map((m) => m[1].trim());
     expect(returned.length).toBeGreaterThanOrEqual(5);
     for (const r of returned)
-      expect(["GENERIC_FAIL", "THROTTLED", "UNAVAILABLE", "NO_ACCESS"]).toContain(r);
+      expect([
+        "GENERIC_FAIL",
+        "THROTTLED",
+        "UNAVAILABLE",
+        "NO_ACCESS",
+        "LINK_INVALID",
+        "LINK_UNAVAILABLE",
+        "SETPW_REFUSED",
+        "SETPW_TOO_SHORT",
+        "SETPW_TOO_LONG",
+        "SETPW_MISMATCH",
+        "SETPW_REJECTED",
+        'SETPW_NO_ACCESS, done: "no_access"',
+      ]).toContain(r);
   });
 
   it("web/tsconfig.json type-checks the new src/http files it imports", () => {
@@ -309,6 +404,7 @@ describe("server-side only (ADR §1)", () => {
       "dashboardAuthAudit",
       "dashboardMembership",
       "dashboardRevoke",
+      "dashboardEmailLink",
     ]) {
       expect(ts).toContain(`"../src/http/${f}.ts"`);
     }

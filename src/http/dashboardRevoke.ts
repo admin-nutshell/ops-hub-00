@@ -30,6 +30,20 @@ export type RevokeClient = {
 
 const ALREADY_GONE = new Set(["session_not_found", "user_not_found"]);
 
+/**
+ * Map an auth-js error to the shape `isConfirmedRevocation` reads. auth-js
+ * reports a session that no longer exists locally as an
+ * `AuthSessionMissingError` (no `code`); that is the same fact as GoTrue's
+ * `session_not_found`, so it is confirmed (Fable fast-follow (a), PR 4b).
+ */
+export function revokeErrorFrom(error: unknown): RevokeError {
+  if (error === null || error === undefined) return null;
+  if (typeof error !== "object") return {};
+  const e = error as { name?: unknown; status?: unknown; code?: unknown };
+  if (e.name === "AuthSessionMissingError") return { status: e.status, code: "session_not_found" };
+  return { status: e.status, code: e.code };
+}
+
 /** Did the server confirm the session is revoked? Strictly by error code. */
 export function isConfirmedRevocation(error: RevokeError): boolean {
   if (error === null) return true;
