@@ -9,7 +9,8 @@
 -- at the end, and every write probe is expected to be REFUSED (each in its own
 -- sub-block), so nothing is ever left behind.
 --
--- Output: only fixed "PASS"/"SKIP" notices. No row contents, no user ids.
+-- Output: only fixed "PASS"/"SKIP"/"INCONCLUSIVE" notices. No row contents,
+-- no user ids.
 -- Any failure raises an exception whose message starts with "rlstest_fail"
 -- (psql exits non-zero, the transaction is aborted and rolled back).
 --
@@ -134,8 +135,14 @@ begin
   if (select count(*) from public.profiles) <> 0 then
     raise exception 'rlstest_fail T7: the QA profile is visible to another dashboard user';
   end if;
-  raise notice 'PASS T7 positive controls (membership 1, own profile %, cross-user/project 0)',
-    case when prof = 1 then 'updatable' else 'not created yet' end;
+  -- With no profile row yet, the "own profile is updatable" control never
+  -- ran, so T7 is INCONCLUSIVE, never PASS. The workflow's Verdict step
+  -- greps for this exact "INCONCLUSIVE T7" prefix.
+  if prof = 0 then
+    raise notice 'INCONCLUSIVE T7 positive controls: membership 1, cross-user/project 0, but the QA profile does not exist yet (sign the QA account in to the dashboard once, then re-run)';
+  else
+    raise notice 'PASS T7 positive controls (membership 1, own profile updatable, cross-user/project 0)';
+  end if;
 end $$;
 
 rollback;

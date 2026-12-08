@@ -115,5 +115,19 @@ Record each monthly run as a dated evidence file under `docs/security/compliance
 
 **RLS and Data API tests (before the first invite, then monthly).** GitHub → Actions → "Dashboard auth live RLS tests" → Run workflow (dispatch-only, read-only, no inputs).
 - Until the QA account exists, the result is **INCONCLUSIVE**. The negative controls run (GUC unset or random user sees nothing; seven write probes refused with SQLSTATE 42501; Appendix (a)/(b) empty; the anonymous Data API denied on every public table), but the positive controls are skipped.
-- After creating the QA account (staging-only membership, ADR §6 step 5), set two repository secrets yourself with `gh secret set DASHBOARD_QA_EMAIL` and `gh secret set DASHBOARD_QA_PASSWORD` (each prompts for the value; never paste them in chat or a workflow input), then re-run. Pass = **RESULT: PASS**.
-- The log is public: it shows only PASS/FAIL/SKIP lines, counts, HTTP codes and table names.
+- After creating the QA account (staging-only membership, ADR §6 step 5), set two repository secrets yourself with `gh secret set DASHBOARD_QA_EMAIL` and `gh secret set DASHBOARD_QA_PASSWORD` (each prompts for the value; never paste them in chat or a workflow input), then sign the QA account in to the staging dashboard **once** (that creates its profile row), then re-run. Pass = **RESULT: PASS**.
+- If the QA account has never signed in to the dashboard, T7 cannot test "the user can update its own profile" and the result stays **INCONCLUSIVE** (never PASS). Sign it in once and re-run.
+- The run stops at once if the DB login is a superuser, has BYPASSRLS or CREATEROLE, or is not a member of `ops_hub_app`.
+- The log is public: it shows only PASS/FAIL/SKIP/INCONCLUSIVE lines, counts and HTTP codes. It never shows a table or object name, a password, a key or a token.
+- **If Appendix (a) or (b) FAILS**, the log only says how many rows. To see which objects: Supabase → SQL Editor → paste that query from the ADR Appendix (the block starting `-- (a) ` or `-- (b) `) and run it. It is read-only. Fix the grants by a reviewed migration, never by hand.
+- **If the Data API step FAILS**, the log shows a tally of `HTTP/code -> count`. To find the table, run Appendix (a)/(b) in the SQL Editor as above; a table the Data API serves (a `200`) holds a grant, so it shows there. Any other unexpected code (for example a `5xx`) is usually an outage: re-run before investigating.
+
+## 5. Known limit: setting a password after a lost response
+
+An invite or reset link lets one browser session set a password **once** (ADR-0011 PR 4b-ii, F3). The record is in memory, lasts 17 minutes (the 15-minute window plus 2 minutes for clock skew), and is cleared by a restart.
+
+**The limit.** If Supabase accepts the new password but the answer never reaches the dashboard (a timeout, a dropped connection), the dashboard shows "temporarily unavailable" and lets the same session try again. That is deliberate: otherwise an ordinary outage would leave the user stuck with a used link.
+- If they retype the **same** password, Supabase says it is unchanged, and the dashboard treats it as success (audited with `mode: password_unchanged`).
+- If they type a **different** password, that one is set and is the one that counts.
+
+Either way it is the same person, who has just opened the email, within the same 15 minutes. No action is needed. If a user reports "it said unavailable but my password works anyway", this is why.

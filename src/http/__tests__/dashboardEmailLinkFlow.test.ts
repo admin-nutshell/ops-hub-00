@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { AuthThrottle, DEFAULT_LIMITS, SHARED_BUCKET, linkBucketKey } from "../authThrottle";
-import { ConsumedSessions, checkSetPasswordGate } from "../dashboardEmailLink";
+import {
+  CONSUMED_SESSION_TTL_SECONDS,
+  ConsumedSessions,
+  SET_PASSWORD_WINDOW_SECONDS,
+  checkSetPasswordGate,
+} from "../dashboardEmailLink";
 import {
   runConfirmEmailLink,
   runSetPassword,
@@ -368,6 +373,41 @@ describe("ConsumedSessions (F3)", () => {
     t = 1000;
     expect(c.has(SID)).toBe(false);
     expect(c.claim(SID)).toBe(true);
+  });
+
+  it("#609 finding 1: the default TTL is the window plus 120 s", () => {
+    expect(CONSUMED_SESSION_TTL_SECONDS).toBe(SET_PASSWORD_WINDOW_SECONDS + 120);
+    let ms = 0;
+    const c = new ConsumedSessions(undefined, 10, () => ms);
+    c.consume(SID);
+    ms = (SET_PASSWORD_WINDOW_SECONDS + 119) * 1000;
+    expect(c.has(SID)).toBe(true);
+    ms = (SET_PASSWORD_WINDOW_SECONDS + 120) * 1000;
+    expect(c.has(SID)).toBe(false);
+  });
+
+  it("#609 finding 1: a consumed session stays refused for as long as the gate would admit it", () => {
+    // Worst case: the otp timestamp is 60 s in the future (the gate's
+    // clock-skew allowance), and the password is set at once (t = 0).
+    const otpAt = 60;
+    let nowS = 0;
+    const c = new ConsumedSessions(undefined, 10, () => nowS * 1000);
+    const gate = () =>
+      checkSetPasswordGate({
+        claims: { sub: USER, session_id: SID, amr: [{ method: "otp", timestamp: otpAt }] },
+        marker: `invite.${SID}`,
+        nowSeconds: nowS,
+        isConsumed: (s) => c.has(s),
+      });
+    expect(gate().ok).toBe(true);
+    expect(c.claim(SID)).toBe(true);
+    c.consume(SID);
+    // Every second the gate's own window would still admit the session, the
+    // consumed record must refuse it.
+    for (nowS = 0; nowS <= otpAt + SET_PASSWORD_WINDOW_SECONDS + 1; nowS += 1) {
+      const g = gate();
+      expect(g.ok, `t=${nowS}`).toBe(false);
+    }
   });
 
   it("is size-capped", () => {

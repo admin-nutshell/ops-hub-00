@@ -212,8 +212,9 @@ export async function runSetPassword(
   }
 
   // N6: `same_password` means the password already IS this value (for
-  // example our first request succeeded but its response was lost). Treat it
-  // like success: the session is consumed and the other sessions revoked.
+  // example an earlier attempt succeeded but its response was lost, and the
+  // user retried with the same password). Treat it like success: the session
+  // is consumed and the other sessions revoked.
   let unchanged = false;
   if (updateError !== null) {
     const f = signInErrorLogFields(updateError);
@@ -223,7 +224,10 @@ export async function runSetPassword(
     if (kind === "password" && code === "same_password") {
       unchanged = true;
     } else {
-      deps.consumed.release(gate.sessionId); // nothing changed: may try again
+      // The attempt failed, so the session may retry. This does NOT prove
+      // nothing changed: on "unavailable" (a timeout or a lost response) the
+      // update may have been applied. See ConsumedSessions' lost-response limit.
+      deps.consumed.release(gate.sessionId);
       if (kind === "unavailable") return { kind: "error", error: "unavailable" };
       if (kind === "password") return { kind: "error", error: "rejected" };
       // reauthentication_needed, session_not_found, …: not the password's fault.
