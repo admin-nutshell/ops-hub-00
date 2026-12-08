@@ -16,7 +16,7 @@ import {
   type AuthConfig,
   type CookieOpts,
 } from "../../src/http/dashboardAuth";
-import { markerCookieNameFor } from "../../src/http/dashboardEmailLink";
+import { ConsumedSessions, markerCookieNameFor } from "../../src/http/dashboardEmailLink";
 import { AuthThrottle } from "../../src/http/authThrottle";
 import { revokeErrorFrom, revokeSessionStrict } from "../../src/http/dashboardRevoke";
 import {
@@ -38,10 +38,19 @@ export function authPool(): Pool {
 }
 
 /** One throttle per process (single replica; ADR §3). */
-const g = globalThis as unknown as { __opsDashAuthThrottle?: AuthThrottle };
+const g = globalThis as unknown as {
+  __opsDashAuthThrottle?: AuthThrottle;
+  __opsDashConsumedSessions?: ConsumedSessions;
+};
 export function authThrottle(): AuthThrottle {
   g.__opsDashAuthThrottle ??= new AuthThrottle();
   return g.__opsDashAuthThrottle;
+}
+
+/** Email-link sessions that have set (or are setting) a password (F3; single replica). */
+export function consumedSessions(): ConsumedSessions {
+  g.__opsDashConsumedSessions ??= new ConsumedSessions();
+  return g.__opsDashConsumedSessions;
 }
 
 export type CookieAdapter = {

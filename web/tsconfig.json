@@ -45,6 +45,7 @@
     "../src/http/dashboardMembership.ts",
     "../src/http/dashboardRevoke.ts",
     "../src/http/dashboardEmailLink.ts",
+    "../src/http/dashboardEmailLinkFlow.ts",
     "../src/config/model-allowlist.ts",
     "../src/inngest/utils.ts",
     "../src/inngest/client.ts",

@@ -10035,4 +10035,15 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   idle-expiry mechanism (absolute lifetime from sign-in, so idle sessions die too). pg_cron
   fallback not built. App-side 7-day check kept as defence in depth. Setting added to the
   monthly checklist and to §6 step 5 (before the first invite). → ADR-0011 PR 4b notes
+2026-12-08 [Tech Lead] PR #607 merged at 379ab3d without the F1-F8 commit 9c17c72 (GitHub had
+  not attached it yet); restored unchanged in PR #608. ADR-0011 PR 4b-ii split: 4b-ii-a = F9
+  injected-dependency flows (dashboardEmailLinkFlow.ts) + F3 one-set-per-session store with a
+  synchronous claim + N1/N2 separate link|ip throttle keyspace counting every attempt + N3/N5/
+  N6/N7 + runbook N4 and Supabase settings wording; 4b-ii-b = §8 live RLS dispatch-only
+  workflow + time-box evidence query. Supabase time-box is never shortened (staging shares the
+  prod auth project); only the app-side max age may be. → ADR-0011 PR 4b-ii notes
+2026-12-08 [Tech Lead] ADR-0011 PR 4b-ii-b: §8 live RLS tests as a dispatch-only, read-only
+  workflow (SQLSTATE-asserted denials, verbatim Appendix (a)/(b), Data API must deny; INCONCLUSIVE
+  until the QA account exists). Idle-session proof is a counts-only auth.sessions query, not a
+  stored refresh token (public repo). → ADR-0011 PR 4b-ii notes
 ```
