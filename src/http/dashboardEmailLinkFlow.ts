@@ -44,7 +44,7 @@ export type ConfirmDeps = {
     data: { session: { access_token?: string } | null; user: { id: string } | null };
     error: unknown;
   }>;
-  /** Write the set-password marker cookie (HttpOnly, 15 min). */
+  /** Write the set-password marker cookie (HttpOnly, 15 min). Must throw if it did not land. */
   setMarker(value: string): void;
   /** Strict scope-local revoke of the session now in the jar; clears its cookies. */
   revokeSession(): Promise<boolean>;
@@ -136,7 +136,20 @@ async function verifyLink(deps: ConfirmDeps, link: EmailLinkInput): Promise<Conf
     return { kind: "error", error: "invalid" };
   }
 
-  deps.setMarker(marker);
+  // CodeRabbit #611 (f): verifyOtp has already created a session; if the
+  // marker cannot be written, that session must still be revoked, and the
+  // link is reported unavailable (the user can request a new one).
+  try {
+    deps.setMarker(marker);
+  } catch {
+    deps.log("[dashboard-auth] link marker write failed");
+    const revoked = await deps.revokeSession();
+    await deps.audit("auth.email_link_failed", userId, { reason: "marker_write_failed" });
+    if (!revoked) {
+      await deps.audit("auth.session_revoke_failed", userId, { reason: "marker_write_failed" });
+    }
+    return { kind: "error", error: "unavailable" };
+  }
   await deps.audit("auth.email_link_verified", userId, { reason: link.type });
   return { kind: "redirect", to: "/auth/set-password" };
 }

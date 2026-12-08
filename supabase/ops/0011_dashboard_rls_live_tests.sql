@@ -11,8 +11,11 @@
 --
 -- Output: only fixed "PASS"/"SKIP"/"INCONCLUSIVE" notices. No row contents,
 -- no user ids.
--- Any failure raises an exception whose message starts with "rlstest_fail"
--- (psql exits non-zero, the transaction is aborted and rolled back).
+-- Any failure raises an exception whose message is "rlstest_fail <ID> : <text>".
+-- The ID is fixed (T1a, P3-sqlstate-23503, T7a-n=2, ...): letters, digits,
+-- '-' and '=' only, never a name. The workflow prints ONLY "FAIL <ID>" to the
+-- public log; the text after " : " is for someone reading this file.
+-- (psql exits non-zero, the transaction is aborted and rolled back.)
 --
 -- Denials are asserted by SQLSTATE, not by "it errored": 42501 is both
 -- "permission denied" and "new row violates row-level security policy". A
@@ -35,10 +38,10 @@ do $$
 begin
   perform set_config('app.current_dashboard_user', '', true);
   if (select count(*) from public.profiles) <> 0 then
-    raise exception 'rlstest_fail T1: profiles visible with the dashboard-user GUC unset';
+    raise exception 'rlstest_fail T1a : profiles visible with the dashboard-user GUC unset';
   end if;
   if (select count(*) from public.dashboard_members) <> 0 then
-    raise exception 'rlstest_fail T1: dashboard_members visible with the dashboard-user GUC unset';
+    raise exception 'rlstest_fail T1b : dashboard_members visible with the dashboard-user GUC unset';
   end if;
   raise notice 'PASS T1 GUC unset: zero rows (negative control)';
 end $$;
@@ -51,12 +54,12 @@ begin
   perform set_config('app.current_project', current_setting('rlstest.project'), true);
   if (select count(*) from public.profiles) <> 0
      or (select count(*) from public.dashboard_members) <> 0 then
-    raise exception 'rlstest_fail T2: rows visible to a random dashboard user';
+    raise exception 'rlstest_fail T2a : rows visible to a random dashboard user';
   end if;
   update public.profiles set display_name = display_name;
   get diagnostics n = row_count;
   if n <> 0 then
-    raise exception 'rlstest_fail T2: a random dashboard user updated % profile row(s)', n;
+    raise exception 'rlstest_fail T2b-n=% : a random dashboard user updated profile rows', n;
   end if;
   raise notice 'PASS T2 random user: zero rows, update matches nothing (negative control)';
 end $$;
@@ -79,18 +82,23 @@ declare
   ];
   p text;
   i int := 0;
+  refused boolean;
 begin
   perform set_config('app.current_dashboard_user', gen_random_uuid()::text, true);
   foreach p in array probes loop
     i := i + 1;
+    refused := false;
     begin
       execute p;
-      raise exception 'rlstest_fail write probe % was NOT refused', i;
     exception when others then
       if sqlstate <> '42501' then
-        raise exception 'rlstest_fail write probe %: expected SQLSTATE 42501, got %', i, sqlstate;
+        raise exception 'rlstest_fail P%-sqlstate-% : write probe expected SQLSTATE 42501', i, sqlstate;
       end if;
+      refused := true;
     end;
+    if not refused then
+      raise exception 'rlstest_fail P%-not-refused : write probe was NOT refused', i;
+    end if;
   end loop;
   raise notice 'PASS T3-T6 % write probes refused with 42501', i;
 end $$;
@@ -112,28 +120,28 @@ begin
   perform set_config('app.current_project', current_setting('rlstest.project'), true);
   select count(*) into n from public.dashboard_members;
   if n <> 1 then
-    raise exception 'rlstest_fail T7: the QA member sees % membership rows for the staging project (expected 1)', n;
+    raise exception 'rlstest_fail T7a-n=% : the QA member sees this many membership rows for the staging project (expected 1)', n;
   end if;
   select count(*) into prof from public.profiles;
   if prof > 1 then
-    raise exception 'rlstest_fail T7: the QA user sees % profile rows (expected at most 1)', prof;
+    raise exception 'rlstest_fail T7b-n=% : the QA user sees this many profile rows (expected at most 1)', prof;
   end if;
   if prof = 1 then
     update public.profiles set display_name = display_name;
     get diagnostics n = row_count;
     if n <> 1 then
-      raise exception 'rlstest_fail T7: the QA user could not update its own display_name';
+      raise exception 'rlstest_fail T7c : the QA user could not update its own display_name';
     end if;
   end if;
   -- Same user, another project: no membership.
   perform set_config('app.current_project', gen_random_uuid()::text, true);
   if (select count(*) from public.dashboard_members) <> 0 then
-    raise exception 'rlstest_fail T7: membership visible for a project the QA user is not in';
+    raise exception 'rlstest_fail T7d : membership visible for a project the QA user is not in';
   end if;
   -- Another user: the QA rows disappear.
   perform set_config('app.current_dashboard_user', gen_random_uuid()::text, true);
   if (select count(*) from public.profiles) <> 0 then
-    raise exception 'rlstest_fail T7: the QA profile is visible to another dashboard user';
+    raise exception 'rlstest_fail T7e : the QA profile is visible to another dashboard user';
   end if;
   -- With no profile row yet, the "own profile is updatable" control never
   -- ran, so T7 is INCONCLUSIVE, never PASS. The workflow's Verdict step

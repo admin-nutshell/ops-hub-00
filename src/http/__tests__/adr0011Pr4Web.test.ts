@@ -347,14 +347,28 @@ describe("PR 4b: email links and set-password (N9)", () => {
 
   it("the flows' wiring: real revoke, cookie and throttle functions are passed in", () => {
     const src = actions();
-    const confirm = src.slice(src.indexOf("export async function confirmEmailLink("));
+    // Each slice is exactly one function: from its export to the next export
+    // (CodeRabbit #611 e: the confirm slice used to run on into setPassword).
+    const fnSlice = (name: string) => {
+      const start = src.indexOf(`export async function ${name}(`);
+      expect(start, name).toBeGreaterThan(-1);
+      const next = src.indexOf("\nexport ", start + 1);
+      return src.slice(start, next === -1 ? undefined : next);
+    };
+    const confirm = fnSlice("confirmEmailLink");
+    expect(confirm).not.toContain("export async function setPassword(");
     expect(confirm).toContain("revokeSession: () => revokeSession(supabase, cfg, jar),");
     expect(confirm).toContain("clearAuthCookies: () => clearAuthCookies(cfg, jar),");
     expect(confirm).toContain("throttle: authThrottle(),");
     expect(confirm).toMatch(
-      /setMarker: \(value\) =>\s*jar\.set\(\s*markerName,\s*value,\s*hardenCookieOptions\(\{ maxAge: SET_PASSWORD_WINDOW_SECONDS \}/
+      /setMarker: \(value\) => \{\s*jar\.set\(\s*markerName,\s*value,\s*hardenCookieOptions\(\{ maxAge: SET_PASSWORD_WINDOW_SECONDS \}/
     );
-    const setpw = src.slice(src.indexOf("export async function setPassword("));
+    // A marker that did not land throws, so the flow revokes the new session.
+    expect(confirm).toContain(
+      "if (!jar.getAll().some((c) => c.name === markerName && c.value === value)) {"
+    );
+    expect(confirm).toContain('throw new Error("marker not written");');
+    const setpw = fnSlice("setPassword");
     expect(setpw).toContain("revokeOtherSessions: () => revokeOtherSessions(supabase),");
     expect(setpw).toContain("revokeSession: () => revokeSession(supabase, cfg, jar),");
   });

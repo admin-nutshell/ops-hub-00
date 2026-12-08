@@ -31,7 +31,12 @@ type Call = [string, ...unknown[]];
 
 function confirmDeps(
   verify: ConfirmDeps["verifyOtp"],
-  opts: { revokeOk?: boolean; throttle?: AuthThrottle; clearThrows?: boolean } = {}
+  opts: {
+    revokeOk?: boolean;
+    throttle?: AuthThrottle;
+    clearThrows?: boolean;
+    markerThrows?: boolean;
+  } = {}
 ) {
   const calls: Call[] = [];
   const logs: string[] = [];
@@ -40,7 +45,10 @@ function confirmDeps(
       calls.push(["verifyOtp", p.type]);
       return verify(p);
     },
-    setMarker: (v) => calls.push(["setMarker", v]),
+    setMarker: (v) => {
+      calls.push(["setMarker", v]);
+      if (opts.markerThrows) throw new Error("marker not written");
+    },
     revokeSession: async () => {
       calls.push(["revokeSession"]);
       return opts.revokeOk ?? true;
@@ -100,6 +108,33 @@ describe("runConfirmEmailLink", () => {
         USER,
         { reason: "session_check_failed" },
       ]);
+    }
+  });
+
+  it("CodeRabbit #611 f: a marker write failure after verifyOtp still revokes the new session", async () => {
+    for (const revokeOk of [true, false]) {
+      const { deps, calls, logs } = confirmDeps(okSession({ sub: USER, session_id: SID }), {
+        markerThrows: true,
+        revokeOk,
+      });
+      const r = await runConfirmEmailLink(deps, { link, ipKey: SHARED_BUCKET });
+      expect(r).toEqual({ kind: "error", error: "unavailable" });
+      const names = calls.map((c) => c[0]);
+      // Revoked after the failed marker write, and never reported as verified.
+      expect(names.indexOf("revokeSession")).toBeGreaterThan(names.indexOf("setMarker"));
+      expect(calls).toContainEqual([
+        "audit",
+        "auth.email_link_failed",
+        USER,
+        { reason: "marker_write_failed" },
+      ]);
+      expect(calls.some((c) => c[0] === "audit" && c[1] === "auth.email_link_verified")).toBe(
+        false
+      );
+      expect(calls.some((c) => c[0] === "audit" && c[1] === "auth.session_revoke_failed")).toBe(
+        !revokeOk
+      );
+      expect(logs).toEqual(["[dashboard-auth] link marker write failed"]);
     }
   });
 

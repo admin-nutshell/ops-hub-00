@@ -99,18 +99,39 @@ describe("dashboard-auth-live-rls-tests.yml", () => {
     expect(wf).not.toMatch(/service_role|SERVICE_ROLE|SUPABASE_SECRET/);
   });
 
-  it("B6: the Appendix and table-listing queries run read-only; the probe file does not", () => {
-    const ro = [...wf.matchAll(/PGOPTIONS='-c default_transaction_read_only=on' psql /g)];
-    expect(ro).toHaveLength(2);
+  it("B6: the Appendix and table-listing queries run in a read-only transaction (pooler-safe); the probe file does not", () => {
+    // No startup options: the pooler may not pass them through.
+    expect(wf).not.toContain("PGOPTIONS");
+    expect([...wf.matchAll(/-c "begin read only"/g)]).toHaveLength(2);
     const guc =
       /- name: GUC positive and negative controls[\s\S]*?\n {6}- name:/.exec(wf)?.[0] ?? "";
     expect(guc).toContain("0011_dashboard_rls_live_tests.sql");
-    expect(guc).not.toContain("PGOPTIONS");
+    expect(guc).not.toContain("begin read only");
     const appendix =
       /- name: ADR Appendix \(a\) and \(b\)[\s\S]*?\n {6}- name:/.exec(wf)?.[0] ?? "";
-    expect(appendix).toContain("PGOPTIONS='-c default_transaction_read_only=on' psql ");
+    expect(appendix).toMatch(
+      /-v ON_ERROR_STOP=1 \\\n\s+-c "begin read only" -c "\$Q" -c "rollback" 2>\/dev\/null/
+    );
     const api = /- name: Data API denies[\s\S]*?\n {6}- name:/.exec(wf)?.[0] ?? "";
-    expect(api).toContain("PGOPTIONS='-c default_transaction_read_only=on' psql ");
+    expect(api).toContain('-v ON_ERROR_STOP=1 -c "begin read only" -c');
+    expect(api).toContain('order by 1" -c "rollback" > /tmp/tables.txt 2>/dev/null');
+  });
+
+  it("CodeRabbit (a): the GUC filter prints only fixed test ids and PASS/SKIP/INCONCLUSIVE notices", () => {
+    const sed = /\| sed -n '([^']*)'/.exec(wf)?.[1] ?? "";
+    expect(sed).toContain("s/^.*NOTICE:  \\(\\(PASS\\|SKIP\\|INCONCLUSIVE\\) .*\\)$/\\1/p");
+    expect(sed).toContain(
+      "s/^.*ERROR:  rlstest_fail \\([A-Za-z0-9=-]*\\) : .*$/FAIL \\1 (details withheld;"
+    );
+    // The old rule copied the whole exception text (which named tables).
+    expect(sed).not.toContain("\\(rlstest_fail.*\\)");
+    expect(sed).not.toMatch(/s\/\^\.\*NOTICE: {2}\/\/p/);
+  });
+
+  it("CodeRabbit (b): the QA sign-out fails the run unless it is confirmed", () => {
+    const step = /- name: Sign the QA session out[\s\S]*?\n {6}- name:/.exec(wf)?.[0] ?? "";
+    expect(step).toContain("200|204) ;;");
+    expect(step).toMatch(/\*\) echo "::error::QA sign-out was not confirmed[^\n]*; exit 1 ;;/);
   });
 
   it("B7: actions/checkout is SHA-pinned like the rest of the repo", () => {
@@ -187,7 +208,22 @@ describe("0011_dashboard_rls_live_tests.sql", () => {
 
   it("asserts denials by SQLSTATE 42501, never by 'any error'", () => {
     expect(sql).toContain("if sqlstate <> '42501' then");
-    expect(sql).toContain("raise exception 'rlstest_fail write probe % was NOT refused', i;");
+    expect(sql).toContain(
+      "raise exception 'rlstest_fail P%-not-refused : write probe was NOT refused', i;"
+    );
+    // The not-refused failure is raised OUTSIDE the probe's exception block,
+    // so it is not swallowed and re-raised as "got P0001".
+    expect(sql).toMatch(
+      /end;\n\s+if not refused then\n\s+raise exception 'rlstest_fail P%-not-refused/
+    );
+  });
+
+  it("CodeRabbit (a): every failure carries a fixed id the workflow filter can extract", () => {
+    const raises = [...sql.matchAll(/raise exception '([^']*)'/g)].map((m) => m[1]);
+    expect(raises.length).toBe(11);
+    for (const r of raises) expect(r, r).toMatch(/^rlstest_fail [A-Za-z0-9=%-]+ : /);
+    const ids = raises.map((r) => r.split(" ")[1]);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it("every real write sits in the probe list, each executed in its own exception block", () => {

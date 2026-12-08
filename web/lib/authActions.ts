@@ -284,12 +284,19 @@ export async function confirmEmailLink(
   const result = await runConfirmEmailLink(
     {
       verifyOtp: (p) => supabase.auth.verifyOtp(p),
-      setMarker: (value) =>
+      setMarker: (value) => {
         jar.set(
           markerName,
           value,
           hardenCookieOptions({ maxAge: SET_PASSWORD_WINDOW_SECONDS }, cfg.maxAgeSeconds)
-        ),
+        );
+        // The jar swallows write errors (for Server Components); here a
+        // marker that did not land must fail the flow, which then revokes the
+        // new session (CodeRabbit #611 f).
+        if (!jar.getAll().some((c) => c.name === markerName && c.value === value)) {
+          throw new Error("marker not written");
+        }
+      },
       revokeSession: () => revokeSession(supabase, cfg, jar),
       clearAuthCookies: () => clearAuthCookies(cfg, jar),
       audit: (action, userId, detail) => auditAuth(cfg, action, userId, detail),

@@ -77,11 +77,13 @@ Write down which option was used and the Traefik version. Step C's count of 0 is
    (The first is redirected to a clean `/login`; the second renders a page with a "Continue" button and is not submitted. Neither touches Supabase. `REDACTCHECK…` is not a real token.)
 2. Send one request with a marker `Referer`:
    `curl -s -o /dev/null -H 'Referer: https://example.invalid/REFCHECK<date>' 'https://<dashboard-host>/login'`
-3. **Positive control first.** A count of 0 means nothing unless the log really received these requests. Run
-   `docker exec coolify-proxy tail -n 3 <access-log-file>`
-   and compare the newest line's timestamp with the time you noted: it must be **newer than the test requests**. If buffering is on and there is none yet, send at least `bufferingsize` more plain requests (for example `curl -s -o /dev/null 'https://<dashboard-host>/login'` in a loop) and check again. If access logs are off, record that instead and skip to step 5.
+3. **Positive control first.** A count of 0 means nothing unless the log really received these requests. Use whichever destination Step A found:
+   - access-log **file** set: `docker exec coolify-proxy tail -n 3 <access-log-file>`
+   - **no file path** (Traefik then writes access logs to the container output): `docker logs coolify-proxy --since 15m 2>&1 | tail -n 3`
+
+   Compare the newest line's timestamp with the time you noted: it must be **newer than the test requests**. If buffering is on and there is none yet, send at least `bufferingsize` more plain requests (for example `curl -s -o /dev/null 'https://<dashboard-host>/login'` in a loop) and check again. If access logs are off, record that instead and skip to step 5.
 4. Search for the markers in **both** places, since the destination is easy to get wrong:
-   - the file: `docker exec coolify-proxy grep -c -e REDACTCHECK<date> -e REFCHECK<date> <access-log-file>`
+   - the file (if Step A found one): `docker exec coolify-proxy grep -c -e REDACTCHECK<date> -e REFCHECK<date> <access-log-file>`
    - the container output: `docker logs coolify-proxy --since 15m 2>&1 | grep -c -e REDACTCHECK<date> -e REFCHECK<date>`
 5. **Pass = 0 matches in both, with the positive control seen.** Record the date, host, Traefik version, log path, buffering, the option from Step B, the control and the count in the go-live evidence. Repeat for the second host.
 
@@ -120,6 +122,8 @@ Record each monthly run as a dated evidence file under `docs/security/compliance
 - The run stops at once if the DB login is a superuser, has BYPASSRLS or CREATEROLE, or is not a member of `ops_hub_app`.
 - The log is public: it shows only PASS/FAIL/SKIP/INCONCLUSIVE lines, counts and HTTP codes. It never shows a table or object name, a password, a key or a token.
 - **If Appendix (a) or (b) FAILS**, the log only says how many rows. To see which objects: Supabase → SQL Editor → paste that query from the ADR Appendix (the block starting `-- (a) ` or `-- (b) `) and run it. It is read-only. Fix the grants by a reviewed migration, never by hand.
+- **If the GUC step FAILS**, the log shows only `FAIL <test id>` (for example `FAIL T1a` or `FAIL P3-sqlstate-23503`). Look the ID up in `supabase/ops/0011_dashboard_rls_live_tests.sql`: each `raise exception 'rlstest_fail <ID> : …'` line says what it means.
+- **If "Sign the QA session out" FAILS**, the QA account's session may still be live (its access token still expires on its own, 1 hour by default). Re-run the workflow once Supabase is reachable: its sign-out uses Supabase's default global scope, which ends every session of the QA user, including the earlier one.
 - **If the Data API step FAILS**, the log shows a tally of `HTTP/code -> count`. To find the table, run Appendix (a)/(b) in the SQL Editor as above; a table the Data API serves (a `200`) holds a grant, so it shows there. Any other unexpected code (for example a `5xx`) is usually an outage: re-run before investigating.
 
 ## 5. Known limit: setting a password after a lost response

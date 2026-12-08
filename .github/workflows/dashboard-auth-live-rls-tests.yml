@@ -11,8 +11,11 @@ name: Dashboard auth live RLS tests (ADR-0011 §8, dispatch-only)
 # email, a user id or a row. On a FAIL it prints counts only: to identify the
 # objects, run the ADR Appendix queries yourself in the Supabase SQL Editor.
 # The DB password is masked on its own (raw and URL-decoded), and every psql
-# call either discards stderr or passes it through a fixed-message filter.
-# The Appendix and table-listing queries run in a read-only session.
+# call either discards stderr or passes it through a fixed-message filter
+# that prints only PASS/SKIP/INCONCLUSIVE notices and "FAIL <test id>".
+# The Appendix and table-listing queries run inside `begin read only` ...
+# `rollback` (pooler-safe: no startup options). The QA sign-out must answer
+# 200 or 204, or the run fails.
 #
 # The DB login must be a member of ops_hub_app with no superuser, BYPASSRLS
 # or CREATEROLE attribute, or the run stops before any test.
@@ -164,7 +167,7 @@ jobs:
           psql "$OPS_HUB_APP_LOGIN_URL" -X -q -v ON_ERROR_STOP=1 \
             -v qa_user="${QA_USER_ID:-}" -v project="$PROJECT_ID" \
             -f supabase/ops/0011_dashboard_rls_live_tests.sql 2>&1 \
-            | sed -n 's/^.*NOTICE:  //p; s/^.*ERROR:  \(rlstest_fail.*\)$/FAIL \1/p; s/^.*\(ERROR\|FATAL\):.*$/FAIL other database error (details withheld from the public log)/p' \
+            | sed -n 's/^.*NOTICE:  \(\(PASS\|SKIP\|INCONCLUSIVE\) .*\)$/\1/p; s/^.*ERROR:  rlstest_fail \([A-Za-z0-9=-]*\) : .*$/FAIL \1 (details withheld; the test id is explained in supabase\/ops\/0011_dashboard_rls_live_tests.sql)/p; s/^.*\(ERROR\|FATAL\):.*$/FAIL other database error (details withheld from the public log)/p' \
             | tee /tmp/guc.txt
           echo "GUC tests: completed without a failure"
           # T7 with no QA profile row yet is INCONCLUSIVE, never PASS (Verdict step).
@@ -192,8 +195,10 @@ jobs:
           FAIL=0
           for l in a b; do
             Q=$(jq -r --arg l "$l" '.[$l]' /tmp/queries.json)
-            # Read-only session (B6); stderr discarded (a connection error can quote the DSN).
-            if ! ROWS=$(PGOPTIONS='-c default_transaction_read_only=on' psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -F ' ' -c "$Q" 2>/dev/null); then
+            # Read-only transaction (B6), pooler-safe (no startup options);
+            # stderr discarded (a connection error can quote the DSN).
+            if ! ROWS=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -F ' ' -v ON_ERROR_STOP=1 \
+                -c "begin read only" -c "$Q" -c "rollback" 2>/dev/null); then
               FAIL=1
               echo "FAIL Appendix ($l): database error (details withheld from the public log)"
               continue
@@ -216,10 +221,11 @@ jobs:
       - name: Data API denies every public table and view (anon, and the QA JWT)
         run: |
           set -euo pipefail
-          # Read-only session (B6); stderr discarded (a connection error can quote the DSN).
-          PGOPTIONS='-c default_transaction_read_only=on' psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -c \
+          # Read-only transaction (B6), pooler-safe (no startup options);
+          # stderr discarded (a connection error can quote the DSN).
+          psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -v ON_ERROR_STOP=1 -c "begin read only" -c \
             "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
-             where n.nspname = 'public' and c.relkind in ('r','p','v','m','f') order by 1" > /tmp/tables.txt 2>/dev/null \
+             where n.nspname = 'public' and c.relkind in ('r','p','v','m','f') order by 1" -c "rollback" > /tmp/tables.txt 2>/dev/null \
             || { echo "::error::cannot list the public tables (details withheld from the public log)"; exit 1; }
           TOTAL=$(grep -c . /tmp/tables.txt || true)
           [ "$TOTAL" -gt 0 ] || { echo "::error::no public tables listed (positive control failed)"; exit 1; }
@@ -276,8 +282,13 @@ jobs:
         run: |
           [ -n "${QA_TOKEN:-}" ] || exit 0
           HTTP=$(curl -s --max-time 20 -o /dev/null -w "%{http_code}" -X POST \
-            -H "apikey: $SB_KEY" -H "Authorization: Bearer $QA_TOKEN" "$SB_URL/auth/v1/logout")
+            -H "apikey: $SB_KEY" -H "Authorization: Bearer $QA_TOKEN" "$SB_URL/auth/v1/logout" || true)
           echo "QA sign-out: HTTP $HTTP"
+          # The run must not pass unless the QA session is confirmed revoked.
+          case "$HTTP" in
+            200|204) ;;
+            *) echo "::error::QA sign-out was not confirmed (HTTP $HTTP); see runbook section 4"; exit 1 ;;
+          esac
 
       - name: Verdict
         if: success()
