@@ -10,7 +10,13 @@ Nothing in this runbook needs a secret in chat, a file or a workflow input.
 
 ## 1. Break-glass: "I'm locked out of the dashboard sign-in"
 
-**Why it happens.** The sign-in throttle (`src/http/dashboardThrottle.ts`) is in memory. After repeated wrong passwords for an email, that email backs off; a burst from one network can also fill the per-IP or shared bucket (`DASHBOARD_TRUST_XFF` unset = one shared bucket). Someone else typing wrong passwords for the founder's email can therefore lock the founder out for a while.
+**Why it happens.** The throttle (`src/http/authThrottle.ts`) is in memory. After repeated wrong passwords for an email, that email backs off; a burst from one network can also fill the per-IP or shared bucket (`DASHBOARD_TRUST_XFF` unset = one shared bucket for everyone). Someone else typing wrong passwords for the founder's email can therefore lock the founder out for a while.
+
+**Two separate keyspaces (PR 4b-ii, N1/N2).**
+- **Sign-in** (`/login`): per-email backoff plus the per-IP / shared bucket. Counts failed sign-ins.
+- **Email links** (`POST /auth/confirm`, the "Continue" button): its own `link|<ip>` / `link|shared` bucket. It counts **every** attempt (each one calls Supabase), so it caps how often we call `verifyOtp`. With `DASHBOARD_TRUST_XFF` unset that is 50 link confirmations per 15 minutes for everyone together.
+
+A flood in one keyspace cannot lock out the other: a burst of fake "Continue" clicks does not block sign-in, and a password-guessing burst does not block invite or reset links. A restart clears both.
 
 **Unlock (founder, or Production Manager with founder approval):**
 1. In Coolify, open the dashboard app (confirm it by UUID, not by name: staging and prod can look alike).
@@ -23,7 +29,7 @@ If it happens again soon, someone is guessing: leave the lockout in place, check
 - The password-reset email (once PR 5 ships `/forgot-password`) is a separate path with its own throttle bucket.
 - `DASHBOARD_AUTH=off` through the PR 3 provisioning workflow is the full rollback (Traefik basic auth still protects the dashboard). Never delete the `DASHBOARD_AUTH` row: unset means `enforce`.
 
-**Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2)), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network. Until then the per-email cap stays global on purpose.
+**Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2); the proof is run and recorded before the first invite, §6 step 5), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network; each client then also gets its own link bucket. Until then the per-email cap and the link bucket stay global on purpose.
 
 ---
 
@@ -45,6 +51,7 @@ If access logs are off, nothing is logged. Record "access logs off, Traefik vX.Y
 1. **Preferred: turn access logs off for the dashboard routers only.** Traefik v3.2 or later; confirm against the installed version's docs before relying on it. Add a label to each dashboard app in Coolify:
    `traefik.http.routers.<router-name>.observability.accessLogs=false`
    (one label per router of that app, both the http and https routers). This leaves logging of every other app unchanged.
+   Coolify generates the router names and may regenerate the labels on a redeploy or a domain change: after **every** dashboard redeploy, re-check that the label is still there with the current router names, and re-run Step C.
 2. **Keep access logs, drop the fields that can hold the token,** in the proxy's static configuration:
    ```
    --accesslog.format=json
@@ -54,22 +61,29 @@ If access logs are off, nothing is logged. Record "access logs off, Traefik vX.Y
    ```
    - Field filtering works **only with the JSON format**; the common log format always writes the full request line, query string included. `--accesslog.format=json` is therefore required.
    - `RequestPath` and `RequestLine` both carry the query string (Traefik has no query-only redaction).
-   - `headers.defaultmode=drop` is already Traefik's default (request headers are not logged unless configured); it is listed so that nobody switches it to `keep`. If some headers must be kept, use `defaultmode=keep` **and** `--accesslog.fields.headers.names.Referer=drop`.
+   - `headers.defaultmode=drop` is already Traefik's default for the JSON header fields; it is listed so that nobody switches it to `keep`. If some headers must be kept, use `defaultmode=keep` **and** `--accesslog.fields.headers.names.Referer=drop`.
+   - The common log format also writes the `Referer` (it is part of that format), another reason the JSON format is required.
+   - This is a **server-wide** setting: it removes the request path from the access log of **every app** on the Coolify server, not only the dashboard. Get the founder's approval for that, or use option 1.
 
 Write down which option was used and the Traefik version. Step C's count of 0 is the real gate; the configuration is only the means.
 
 **Step C — verify (read-only; Production Manager or founder).**
 1. Note the time. Open, in a browser or with `curl -s -o /dev/null`, both of:
-   - `https://<dashboard-host>/?token_hash=REDACTCHECK<date>`
-   - `https://<dashboard-host>/auth/confirm?token_hash=REDACTCHECK<date>&type=invite`
+   - `'https://<dashboard-host>/?token_hash=REDACTCHECK<date>'`
+   - `'https://<dashboard-host>/auth/confirm?token_hash=REDACTCHECK<date>&type=invite'`
+
+   Single-quote the URLs in a shell (`curl -s -o /dev/null '<url>'`): unquoted, the `&` ends the command and `?` can be expanded.
 
    (The first is redirected to a clean `/login`; the second renders a page with a "Continue" button and is not submitted. Neither touches Supabase. `REDACTCHECK…` is not a real token.)
 2. Send one request with a marker `Referer`:
-   `curl -s -o /dev/null -H "Referer: https://example.invalid/REFCHECK<date>" https://<dashboard-host>/login`
-3. **Positive control first.** A count of 0 means nothing unless the log really received these requests. Confirm that the log (the file path from Step A; `docker logs coolify-proxy` only if no file path is set) has a line **newer than the test requests**. If buffering is on and there is none yet, send at least `bufferingsize` more plain requests (for example `curl -s -o /dev/null https://<dashboard-host>/login` in a loop) and check again. If access logs are off, record that instead and skip to step 5.
-4. Search that log for the markers, for example:
-   `docker exec coolify-proxy grep -c -e REDACTCHECK<date> -e REFCHECK<date> <access-log-file>`
-5. **Pass = 0 matches, with the positive control seen.** Record the date, host, Traefik version, log path, buffering, the option from Step B, the control and the count in the go-live evidence. Repeat for the second host.
+   `curl -s -o /dev/null -H 'Referer: https://example.invalid/REFCHECK<date>' 'https://<dashboard-host>/login'`
+3. **Positive control first.** A count of 0 means nothing unless the log really received these requests. Run
+   `docker exec coolify-proxy tail -n 3 <access-log-file>`
+   and compare the newest line's timestamp with the time you noted: it must be **newer than the test requests**. If buffering is on and there is none yet, send at least `bufferingsize` more plain requests (for example `curl -s -o /dev/null 'https://<dashboard-host>/login'` in a loop) and check again. If access logs are off, record that instead and skip to step 5.
+4. Search for the markers in **both** places, since the destination is easy to get wrong:
+   - the file: `docker exec coolify-proxy grep -c -e REDACTCHECK<date> -e REFCHECK<date> <access-log-file>`
+   - the container output: `docker logs coolify-proxy --since 15m 2>&1 | grep -c -e REDACTCHECK<date> -e REFCHECK<date>`
+5. **Pass = 0 matches in both, with the positive control seen.** Record the date, host, Traefik version, log path, buffering, the option from Step B, the control and the count in the go-live evidence. Repeat for the second host.
 
 Re-run Step C on the monthly checklist and after any Coolify or Traefik upgrade (an upgrade can reset the proxy configuration).
 
@@ -78,10 +92,17 @@ Re-run Step C on the monthly checklist and after any Coolify or Traefik upgrade 
 ## 3. Supabase settings this sign-in depends on (founder, monthly checklist)
 
 In the Supabase dashboard (project `yocoljutbiizdbfraapx`) → Authentication:
-- **Sessions → Time-box user sessions = 7 days (168 h).** Decision recorded in ADR-0011 PR 4b notes (set by the founder 2026-12-08). This is an absolute lifetime counted from sign-in, not the separate "Inactivity timeout" setting: any session older than 7 days can no longer refresh, used or not, so an idle session dies too. The app's own 7-day check stays as a second layer.
+"Founder-reported" below means the founder reported it through the coordinator; the repo cannot see these settings, so the monthly run is the verification.
+
+- **Sessions → Time-box user sessions = 7 days (168 h).** Founder-reported as set (2026-12-08). Decision recorded in ADR-0011 PR 4b notes. This is an absolute lifetime counted from sign-in, not the separate "Inactivity timeout" setting: any session older than 7 days can no longer refresh, used or not, so an idle session dies too. The app's own 7-day check stays as a second layer.
 - Sign-ups disabled, only the email provider on, anonymous sign-ins off (also checked by the scheduled `/auth/v1/settings` workflow from PR 3).
-- **Secure password change: leave it ON.** With it on, Supabase may answer the set-password step with `reauthentication_needed`; the page then says a fresh link is needed. Verify the invite and reset flows on staging with it on; do not turn it off to make the flow work.
-- **Magic link / email-OTP sign-in is not used by the dashboard.** Note that GoTrue accepts `type=recovery` for a magic-link token and `type=invite` for a sign-up token, so the link type alone is not a control. The real controls are: sign-ups disabled, and the membership check (a user who is not a member gets no access).
+- **Minimum password length = 14.** Founder-reported done (2026-12-08). The app enforces the same minimum.
+- **Secure password change: ON** (founder-reported done). With it on, Supabase may answer the set-password step with `reauthentication_needed`; the page then says a fresh link is needed. Verify the invite and reset flows on staging with it on; do not turn it off to make the flow work.
+- **Require current password (Supabase's own setting): OFF until tested on staging.** This is the Supabase switch, not the app's own "change password needs the current password" rule (PR 5). The invite and reset flows have no current password, so turning it on first could break them; decide after the staging test.
+- **Magic link / email-OTP sign-in: turn it OFF only after invite and reset have both been tested on staging**, and turn it back ON at once if either breaks (the invite and reset emails may depend on the same switch). The dashboard never offers it. GoTrue accepts `type=recovery` for a magic-link token and `type=invite` for a sign-up token, so the link type alone is not a control. The real controls are: sign-ups disabled, and the membership check (a user who is not a member gets no access).
+- **Leaked-password protection: ON**, if the plan offers it.
+- **Email OTP length: the maximum** the dashboard allows.
+- **Invite-link validity:** invite links last as long as the **Email OTP expiration** (3600 s). Confirm on staging that an invite link older than that is refused.
 - Redirect URLs and email templates as in ADR-0011 §3 and §5.
 
 Record each monthly run as a dated evidence file under `docs/security/compliance/`.
