@@ -6,6 +6,7 @@ import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembers
 import { checkSetPasswordGate } from "../../src/http/dashboardEmailLink";
 import {
   authPool,
+  consumedSessions,
   createAuthClient,
   getAuthConfig,
   markerCookieName,
@@ -74,7 +75,7 @@ export const requireMember = cache(async (): Promise<GateResult> => {
 
 /** The N9 gate, shared by the set-password page and its action. */
 export async function setPasswordGate(): Promise<
-  | { ok: true; type: "invite" | "recovery"; userId: string }
+  | { ok: true; type: "invite" | "recovery"; userId: string; sessionId: string }
   | { ok: false; reason: string; userId: string | null }
 > {
   const cfg = getAuthConfig();
@@ -95,11 +96,13 @@ export async function setPasswordGate(): Promise<
     claims: v?.claims ?? null,
     marker,
     nowSeconds: Math.floor(Date.now() / 1000),
+    // F3: a session that already set its password (or is setting it now) is refused.
+    isConsumed: (sid) => consumedSessions().has(sid),
   });
   // A refused but validated session still names its user, so the refusal is
   // audited and throttled per user, not lumped into the anonymous bucket (F5).
   if (!gate.ok || !v) {
     return { ok: false, reason: gate.ok ? "no_session" : gate.reason, userId: v?.userId ?? null };
   }
-  return { ok: true, type: gate.type, userId: v.userId };
+  return { ok: true, type: gate.type, userId: v.userId, sessionId: gate.sessionId };
 }

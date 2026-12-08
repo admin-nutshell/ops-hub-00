@@ -81,7 +81,7 @@ export type SetPasswordGate =
   | { ok: true; type: EmailLinkType; sessionId: string }
   | {
       ok: false;
-      reason: "no_session" | "no_marker" | "marker_mismatch" | "not_otp" | "stale";
+      reason: "no_session" | "no_marker" | "marker_mismatch" | "not_otp" | "stale" | "consumed";
     };
 
 /**
@@ -98,6 +98,8 @@ export function checkSetPasswordGate(input: {
   marker: string | null | undefined;
   nowSeconds: number;
   windowSeconds?: number;
+  /** F3: true when this session id has already set (or is setting) a password. */
+  isConsumed?: (sessionId: string) => boolean;
 }): SetPasswordGate {
   const window = input.windowSeconds ?? SET_PASSWORD_WINDOW_SECONDS;
   const sessionId = input.claims?.session_id;
@@ -116,7 +118,82 @@ export function checkSetPasswordGate(input: {
   if (newest < input.nowSeconds - window || newest > input.nowSeconds + 60) {
     return { ok: false, reason: "stale" };
   }
+  if (input.isConsumed?.(marker.sessionId)) return { ok: false, reason: "consumed" };
   return { ok: true, type: marker.type, sessionId: marker.sessionId };
+}
+
+/**
+ * F3 (Fable, 4b-i review): one email-link session may set a password ONCE.
+ * In memory, so single replica only (the same accepted limit as the throttle,
+ * ADR "Consequences"); entries live for the set-password window and the map
+ * is size-capped.
+ *
+ * `claim` is synchronous, so two concurrent set-password POSTs for the same
+ * session cannot both pass between the gate and `updateUser`: the second
+ * claim fails. A claim is `release`d when nothing was changed (password
+ * refused, Supabase unavailable) and `consume`d once the password is set.
+ */
+export class ConsumedSessions {
+  private readonly entries = new Map<string, { consumed: boolean; expiresAt: number }>();
+
+  constructor(
+    private readonly ttlMs: number = SET_PASSWORD_WINDOW_SECONDS * 1000,
+    private readonly maxEntries: number = 10_000,
+    private readonly now: () => number = Date.now
+  ) {}
+
+  /** Claimed or consumed, and not expired. */
+  has(sessionId: string): boolean {
+    const e = this.entries.get(sessionId.toLowerCase());
+    if (!e) return false;
+    if (e.expiresAt <= this.now()) {
+      this.entries.delete(sessionId.toLowerCase());
+      return false;
+    }
+    return true;
+  }
+
+  /** Take the session for one set-password attempt; false if already taken. */
+  claim(sessionId: string): boolean {
+    if (this.has(sessionId)) return false;
+    this.prune();
+    this.entries.set(sessionId.toLowerCase(), {
+      consumed: false,
+      expiresAt: this.now() + this.ttlMs,
+    });
+    return true;
+  }
+
+  /** Nothing changed: let the same session try again. Never un-consumes. */
+  release(sessionId: string): void {
+    const k = sessionId.toLowerCase();
+    if (this.entries.get(k)?.consumed === false) this.entries.delete(k);
+  }
+
+  /** The password was set: this session may not set it again. */
+  consume(sessionId: string): void {
+    this.entries.set(sessionId.toLowerCase(), {
+      consumed: true,
+      expiresAt: this.now() + this.ttlMs,
+    });
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+
+  private prune(): void {
+    const t = this.now();
+    for (const [k, v] of this.entries) if (v.expiresAt <= t) this.entries.delete(k);
+    // Still full: drop the oldest. Entries are created only by sessions that
+    // passed N9 (a fresh email-link session), so an outsider cannot fill the
+    // map; if it ever fills, a dropped session is limited only by the
+    // 15-minute window again (the 4b-i behaviour).
+    for (const k of this.entries.keys()) {
+      if (this.entries.size < this.maxEntries) break;
+      this.entries.delete(k);
+    }
+  }
 }
 
 /** New-password shape check. Messages are fixed; the input is never echoed. */

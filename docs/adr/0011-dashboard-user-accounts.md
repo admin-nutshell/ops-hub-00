@@ -185,7 +185,7 @@ URL config:
   2. **Today:** run the Appendix as a **baseline**. It is read-only, and it answers a question that exists independently of this ADR: is any FreeScout customer-message table reachable with the public key? **If any (d) column shows true, treat it as a PIPEDA incident and stop.**
   3. PR 2 applied; Appendix re-run (expected results below).
   4. PR 3, then PR 4, then deploy staging with `off`.
-  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, and the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified. The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
+  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified, and the `DASHBOARD_TRUST_XFF=rightmost` proof (PR 4 notes, precondition 1) is either recorded or explicitly deferred (then the throttle stays on the shared buckets). The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
   6. Staging set to `enforce`.
   7. PR 5 and PR 6 merged and deployed to staging.
   8. QA e2e and founder checks, including the reset email and profile.
@@ -553,3 +553,26 @@ Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request car
 - **F7** `rejected` sign-in errors are logged as status and code too.
 - **F8** Revoking the other sessions gets two attempts and, on failure, its own `auth.session_revoke_failed` row (`scope: others`).
 - Fast-follow (d) is not pinned by a static test.
+
+### PR 4b-ii notes (2026-12-08)
+
+**Merge-order fix found first.** PR #607 was merged at `379ab3d`: GitHub had not yet attached the follow-up commit `9c17c72` (Fable's 4b-i conditions F1–F8) when it was merged, so `main` lacked them. PR #608 restores that commit unchanged; this PR is stacked on it.
+
+**4b-ii is split in two** (separate review surfaces): **4b-ii-a (this one)** is auth logic and runbook wording; **4b-ii-b (next)** is the §8 live RLS dispatch-only workflow and the idle-session (time-box) evidence check.
+
+**F9: the flows are now plain functions over injected dependencies** (`src/http/dashboardEmailLinkFlow.ts`: `runConfirmEmailLink`, `runSetPassword`). `web/lib/authActions.ts` only wires the real Supabase client, cookie jar, throttle, audit writer and membership check, and maps results to messages; `redirect()` stays in the action. Behaviour is unit-tested with fakes (`dashboardEmailLinkFlow.test.ts`), including ordering, concurrency and the lost-response case; static tests pin the wiring and that the flow has no I/O of its own.
+
+**F3: one password set per email-link session.** `ConsumedSessions` (in memory, single replica, 15-minute entries, size-capped) is checked by the N9 gate on the page and in the action (`consumed` reason). The action claims the session id **synchronously** before calling `updateUser`, so a second concurrent POST is refused; the claim is released when nothing changed (weak password, Supabase unavailable, other refusals) and consumed once the password is set. Entries exist only for sessions that already passed N9, so an outsider cannot fill the map.
+
+**Throttle (N1/N2).** The confirm POST has its own keyspace (`link|<ipKey>`) that counts **every** admitted attempt, so it bounds `verifyOtp` calls upstream; sign-in and link confirmation can no longer starve each other. The shared-bucket cap applies in every keyspace (`link|shared` gets the shared cap, 50 per 15 minutes) and pruning never drops a shared bucket. Audits use a separate dedupe kind (`link_throttled`).
+
+**Other fixes from Fable's delta review of `9c17c72`.**
+- **N3:** if `verifyOtp` throws, the auth cookies are cleared locally, best effort, in their own try/catch.
+- **N5:** the set-password log line reads "credential update failed: status … code …".
+- **N6:** `same_password` inside a gated session (for example our first request succeeded but its response was lost) follows the success path: the session is consumed, other sessions revoked, and the event audited with `mode: password_unchanged`.
+- **N7:** the `update_refused` audit is written once per window per user (`set_password_update_refused`).
+- **N2/N4:** runbook §1 (two keyspaces; corrected file name `src/http/authThrottle.ts`) and §2 (grep both the file and `docker logs`; single-quoted URLs; option 2 is server-wide; the common log format writes `Referer`; positive control via `tail -n 3`; Coolify may regenerate router labels).
+
+**Supabase settings (runbook §3; founder-reported through the coordinator, not repo-verified):** time-box 7 days and minimum password length 14 set 2026-12-08; Secure password change ON. Still to decide on staging: magic link / email OTP OFF only after invite and reset both pass (back ON if either breaks); Supabase's "Require current password" OFF until tested (distinct from the app's own PR 5 rule); leaked-password protection ON if offered; Email OTP length at the maximum; invite-link validity equals the Email OTP expiration (3600 s), to confirm on staging.
+
+**Time-box mechanism, from source (`supabase/auth`).** The time-box is not stored per session: GoTrue compares `session.created_at + timebox` with the current time when the session is used (`internal/models/sessions.go`, `SessionPastTimebox`), and a cleanup job deletes sessions more than 24 h past it (`internal/models/cleanup.go`). So no session should exist more than 8 days after creation once the setting is on; 4b-ii-b turns that into a founder-run, counts-only evidence query. The staging app-side max age (`DASHBOARD_SESSION_MAX_AGE_HOURS`) may be shortened for testing; the Supabase time-box is **never** shortened, since staging shares the production auth project.

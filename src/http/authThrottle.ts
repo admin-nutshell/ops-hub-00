@@ -23,6 +23,21 @@ import { isIP } from "node:net";
 
 export const SHARED_BUCKET = "shared";
 
+/**
+ * The email-link POST's own keyspace (PR 4b-ii N1/N2): `link|<ipKey>`. It
+ * counts every admitted attempt, so it bounds how often we call `verifyOtp`
+ * upstream, and it never shares a counter with sign-in, so a flood of one
+ * cannot lock out the other.
+ */
+export function linkBucketKey(ipKey: string): string {
+  return "link|" + ipKey;
+}
+
+/** True for the shared bucket in any keyspace (`shared`, `link|shared`). */
+export function isSharedBucket(key: string): boolean {
+  return key === SHARED_BUCKET || key.endsWith("|" + SHARED_BUCKET);
+}
+
 export type ThrottleLimits = {
   /** Failures for one email before backoff starts. */
   emailFreeFailures: number;
@@ -133,8 +148,7 @@ export class AuthThrottle {
     if (e && e.lockedUntil > t) return { allowed: false, retryAfterMs: e.lockedUntil - t };
     const ip = this.ips.get(ipKey);
     if (ip && t - ip.windowStart < this.limits.ipWindowMs) {
-      const cap =
-        ipKey === SHARED_BUCKET ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
+      const cap = isSharedBucket(ipKey) ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
       if (ip.failures >= cap) {
         return { allowed: false, retryAfterMs: ip.windowStart + this.limits.ipWindowMs - t };
       }
@@ -165,7 +179,7 @@ export class AuthThrottle {
     const ip = this.ips.get(ipKey);
     const ipFailures = ip && t - ip.windowStart < this.limits.ipWindowMs ? ip.failures : 0;
     const ipInFlight = this.inFlightIps.get(ipKey) ?? 0;
-    const cap = ipKey === SHARED_BUCKET ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
+    const cap = isSharedBucket(ipKey) ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
     if (ipFailures + ipInFlight >= cap) return { allowed: false, retryAfterMs: IN_FLIGHT_RETRY_MS };
 
     this.inFlightEmails.set(eKey, emailInFlight + 1);
@@ -196,7 +210,7 @@ export class AuthThrottle {
     const inWindow = ip !== undefined && t - ip.windowStart < this.limits.ipWindowMs;
     const ipFailures = inWindow ? ip.failures : 0;
     const ipInFlight = this.inFlightIps.get(ipKey) ?? 0;
-    const cap = ipKey === SHARED_BUCKET ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
+    const cap = isSharedBucket(ipKey) ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
     if (ipFailures >= cap) {
       return { allowed: false, retryAfterMs: ip!.windowStart + this.limits.ipWindowMs - t };
     }
@@ -297,7 +311,7 @@ export class AuthThrottle {
     for (const map of [this.audited, this.emails, this.ips] as Map<string, unknown>[]) {
       for (const k of [...map.keys()]) {
         if (!over()) return;
-        if (map === this.ips && k === SHARED_BUCKET) continue;
+        if (map === this.ips && isSharedBucket(k)) continue;
         map.delete(k);
       }
     }

@@ -6,6 +6,8 @@ import {
   clientIpKey,
   emailKey,
   ipv6Prefix64,
+  isSharedBucket,
+  linkBucketKey,
   parseTrustXff,
 } from "../authThrottle";
 
@@ -279,5 +281,58 @@ describe("reserveIp / settleIp (PR 4b F4: email-link POST)", () => {
     expect(t.reserve(emailKey("a@b.c"), SHARED_BUCKET).allowed).toBe(false);
     c.advance(limits.ipWindowMs);
     expect(t.reserveIp(SHARED_BUCKET).allowed).toBe(true);
+  });
+});
+
+describe("email-link keyspace (PR 4b-ii N1/N2)", () => {
+  const limits = { ...DEFAULT_LIMITS, ipMaxFailures: 3, sharedMaxFailures: 5 };
+
+  it("link|shared is a shared bucket and gets the shared cap", () => {
+    expect(linkBucketKey(SHARED_BUCKET)).toBe("link|shared");
+    expect(isSharedBucket("link|shared")).toBe(true);
+    expect(isSharedBucket("link|ip:203.0.113.9")).toBe(false);
+    const t = new AuthThrottle(limits, clock().now);
+    const k = linkBucketKey(SHARED_BUCKET);
+    for (let i = 0; i < 5; i += 1) {
+      expect(t.reserveIp(k).allowed).toBe(true);
+      t.settleIp(k, "failure");
+    }
+    expect(t.reserveIp(k).allowed).toBe(false);
+  });
+
+  it("a flood of email-link POSTs does not lock sign-in out (and vice versa)", () => {
+    const t = new AuthThrottle(limits, clock().now);
+    const link = linkBucketKey(SHARED_BUCKET);
+    for (let i = 0; i < 5; i += 1) {
+      t.reserveIp(link);
+      t.settleIp(link, "failure");
+    }
+    expect(t.reserveIp(link).allowed).toBe(false);
+    expect(t.reserve(emailKey("a@b.c"), SHARED_BUCKET).allowed).toBe(true);
+    t.settle(emailKey("a@b.c"), SHARED_BUCKET, "void");
+
+    const t2 = new AuthThrottle(limits, clock().now);
+    for (let i = 0; i < 5; i += 1) {
+      t2.reserve(emailKey(`u${i}@b.c`), SHARED_BUCKET);
+      t2.settle(emailKey(`u${i}@b.c`), SHARED_BUCKET, "failure");
+    }
+    expect(t2.reserve(emailKey("z@b.c"), SHARED_BUCKET).allowed).toBe(false);
+    expect(t2.reserveIp(linkBucketKey(SHARED_BUCKET)).allowed).toBe(true);
+  });
+
+  it("pruning never drops a shared bucket in any keyspace", () => {
+    const small = { ...limits, maxEntries: 4, sharedMaxFailures: 2 };
+    const t = new AuthThrottle(small, clock().now);
+    const link = linkBucketKey(SHARED_BUCKET);
+    for (let i = 0; i < 2; i += 1) {
+      t.reserveIp(link);
+      t.settleIp(link, "failure");
+    }
+    for (let i = 0; i < 20; i += 1) {
+      const k = linkBucketKey(`ip:198.51.100.${i}`);
+      t.reserveIp(k);
+      t.settleIp(k, "failure");
+    }
+    expect(t.reserveIp(link).allowed).toBe(false);
   });
 });
