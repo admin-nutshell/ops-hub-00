@@ -75,19 +75,19 @@ export const requireMember = cache(async (): Promise<GateResult> => {
 /** The N9 gate, shared by the set-password page and its action. */
 export async function setPasswordGate(): Promise<
   | { ok: true; type: "invite" | "recovery"; userId: string }
-  | { ok: false; reason: string }
+  | { ok: false; reason: string; userId: string | null }
 > {
   const cfg = getAuthConfig();
-  if (!authPagesAvailable(cfg)) return { ok: false, reason: "unavailable" };
+  if (!authPagesAvailable(cfg)) return { ok: false, reason: "unavailable", userId: null };
   const markerName = markerCookieName(cfg);
-  if (!markerName) return { ok: false, reason: "unavailable" };
+  if (!markerName) return { ok: false, reason: "unavailable", userId: null };
   let supabase: ReturnType<typeof createAuthClient>;
   let jar: CookieAdapter;
   try {
     jar = await requestCookieJar();
     supabase = createAuthClient(cfg, jar);
   } catch {
-    return { ok: false, reason: "unavailable" };
+    return { ok: false, reason: "unavailable", userId: null };
   }
   const v = await readValidatedClaims(supabase);
   const marker = jar.getAll().find((c) => c.name === markerName)?.value ?? null;
@@ -96,6 +96,10 @@ export async function setPasswordGate(): Promise<
     marker,
     nowSeconds: Math.floor(Date.now() / 1000),
   });
-  if (!gate.ok || !v) return { ok: false, reason: gate.ok ? "no_session" : gate.reason };
+  // A refused but validated session still names its user, so the refusal is
+  // audited and throttled per user, not lumped into the anonymous bucket (F5).
+  if (!gate.ok || !v) {
+    return { ok: false, reason: gate.ok ? "no_session" : gate.reason, userId: v?.userId ?? null };
+  }
   return { ok: true, type: gate.type, userId: v.userId };
 }

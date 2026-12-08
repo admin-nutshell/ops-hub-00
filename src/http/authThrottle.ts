@@ -185,6 +185,32 @@ export class AuthThrottle {
     else if (outcome === "success") this.recordSuccess(eKey);
   }
 
+  /**
+   * IP-only admission (PR 4b, Fable F4): for paths that have no email, such as
+   * the email-link POST. Same per-IP / shared-bucket cap as `reserve`, with
+   * in-flight attempts counted; no email backoff. Settle with `settleIp`.
+   */
+  reserveIp(ipKey: string): ThrottleVerdict {
+    const t = this.now();
+    const ip = this.ips.get(ipKey);
+    const inWindow = ip !== undefined && t - ip.windowStart < this.limits.ipWindowMs;
+    const ipFailures = inWindow ? ip.failures : 0;
+    const ipInFlight = this.inFlightIps.get(ipKey) ?? 0;
+    const cap = ipKey === SHARED_BUCKET ? this.limits.sharedMaxFailures : this.limits.ipMaxFailures;
+    if (ipFailures >= cap) {
+      return { allowed: false, retryAfterMs: ip!.windowStart + this.limits.ipWindowMs - t };
+    }
+    if (ipFailures + ipInFlight >= cap) return { allowed: false, retryAfterMs: IN_FLIGHT_RETRY_MS };
+    this.inFlightIps.set(ipKey, ipInFlight + 1);
+    return { allowed: true };
+  }
+
+  /** Settle a `reserveIp` attempt exactly once; `failure` counts against the IP bucket. */
+  settleIp(ipKey: string, outcome: AttemptOutcome): void {
+    AuthThrottle.decrement(this.inFlightIps, ipKey);
+    if (outcome === "failure") this.recordIpFailure(ipKey);
+  }
+
   private static decrement(map: Map<string, number>, key: string): void {
     const n = (map.get(key) ?? 0) - 1;
     if (n > 0) map.set(key, n);
@@ -203,7 +229,12 @@ export class AuthThrottle {
       e.lockedUntil = t + lock;
     }
     this.emails.set(eKey, e);
+    this.recordIpFailure(ipKey, t);
+  }
 
+  private recordIpFailure(ipKey: string, at?: number): void {
+    const t = at ?? this.now();
+    if (at === undefined) this.prune(t);
     const ip = this.ips.get(ipKey);
     if (!ip || t - ip.windowStart >= this.limits.ipWindowMs) {
       this.ips.set(ipKey, { failures: 1, windowStart: t });

@@ -339,6 +339,59 @@ describe("PR 4b: email links and set-password (N9)", () => {
     const core = read(join(WEB, "lib", "authCore.ts"));
     expect(core).toContain("return { error: revokeErrorFrom(error) };");
   });
+
+  it("the confirm POST is IP-throttled and always settles (F4)", () => {
+    const body = actions().slice(actions().indexOf("export async function confirmEmailLink("));
+    expect(body.indexOf("throttle.reserveIp(ipKey)")).toBeLessThan(
+      body.indexOf("verifyEmailLink(")
+    );
+    expect(body).toMatch(/\} finally \{[^}]*throttle\.settleIp\(ipKey, ipOutcome\);/);
+  });
+
+  it("a session verifyOtp created but our check refused is revoked and audited (F2)", () => {
+    const src = actions();
+    const body = src.slice(src.indexOf("async function verifyEmailLink("));
+    expect(body).toContain("created = !error && !!data.session;");
+    expect(body).toContain("decideEmailLinkOutcome({");
+    const failed = body.slice(body.indexOf('outcome.kind === "session_check_failed"'));
+    expect(failed.indexOf("await revokeSession(supabase, cfg, jar)")).toBeGreaterThan(0);
+    expect(failed).toContain(
+      'auditAuth(cfg, "auth.email_link_failed", userId, { reason: "session_check_failed" })'
+    );
+    expect(failed).toContain('auditAuth(cfg, "auth.session_revoke_failed", userId');
+    // The marker is set only after every failure branch has returned.
+    expect(body.indexOf("jar.set(\n    markerName")).toBeGreaterThan(
+      body.indexOf('outcome.kind === "session_check_failed"')
+    );
+  });
+
+  it("set-password refusals are audited under the user id when known (F5)", () => {
+    const body = actions().slice(actions().indexOf("export async function setPassword("));
+    expect(body).toContain(
+      'auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: gate.reason })'
+    );
+    expect(body).toContain("classifyPasswordUpdateError(updateError)");
+    expect(body).toContain(
+      'auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: "update_refused" })'
+    );
+  });
+
+  it("revoking the other sessions gets two attempts and its own failure row (F8)", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    const fn = core.slice(core.indexOf("export async function revokeOtherSessions("));
+    expect(fn.slice(0, fn.indexOf("export async function revokeSession("))).toMatch(
+      /clearLocal: \(\) => undefined,\s*\},\s*2\s*\);/
+    );
+    expect(actions()).toContain(
+      'auditAuth(cfg, "auth.session_revoke_failed", gate.userId, { scope: "others" })'
+    );
+  });
+
+  it("rejected sign-ins are logged as status and code only (F7)", () => {
+    expect(actions()).toContain(
+      'console.error("[dashboard-auth] sign-in rejected: status " + f.status + " code " + f.code);'
+    );
+  });
 });
 
 describe("server-side only (ADR §1)", () => {

@@ -31,37 +31,45 @@ If it happens again soon, someone is guessing: leave the lockout in place, check
 
 **Why.** Email links carry a one-time `token_hash` in the query string. The app never logs it, but the reverse proxy might: an access log line holds the request path **with its query string**, and the `Referer` header of the next request can repeat the same URL. Both must stay out of logs on **both** dashboard hosts, on every path, including `/` (§3 "Never log"). Required before the first invite (ADR-0011 §6 step 5).
 
-**Step A — find out whether access logs are on (read-only).**
-On the Coolify server, look at the proxy configuration (Coolify → Servers → Proxy → configuration, or the `coolify-proxy` container's command line). Access logging is on only if `--accesslog=true` (or an `accessLog:` block) is present. Note the Traefik version shown by `docker exec coolify-proxy traefik version`.
-- **Access logs off:** nothing is logged. Record "access logs off, Traefik vX.Y, date" in the go-live evidence and skip to Step C to confirm.
-- **Access logs on:** do Step B.
+**Step A — find out whether access logs are on, and where they go (read-only).**
+On the Coolify server, look at the proxy configuration (Coolify → Servers → Proxy → configuration, or the `coolify-proxy` container's command line). Write down:
+- whether access logging is on: `--accesslog=true` (or an `accessLog:` block);
+- **the access-log file path** (`--accesslog.filepath=…`). Coolify proxies usually log to a file inside the container, not to `docker logs`;
+- **the buffering** (`--accesslog.bufferingsize=…`): with buffering, lines reach the file only after that many requests;
+- the format (`--accesslog.format=…`; unset means the common log format);
+- the Traefik version: `docker exec coolify-proxy traefik version`.
+
+If access logs are off, nothing is logged. Record "access logs off, Traefik vX.Y, date" in the go-live evidence and still run Step C. If they are on, do Step B.
 
 **Step B — change (needs founder approval; a proxy restart is a brief outage for every app on the server).** Choose one:
-1. **Preferred, Traefik v3.1 or later:** turn access logs off for the dashboard routers only, with a label on each dashboard app in Coolify:
+1. **Preferred: turn access logs off for the dashboard routers only.** Traefik v3.2 or later; confirm against the installed version's docs before relying on it. Add a label to each dashboard app in Coolify:
    `traefik.http.routers.<router-name>.observability.accessLogs=false`
    (one label per router of that app, both the http and https routers). This leaves logging of every other app unchanged.
-2. **Any Traefik v2.x/v3.x:** keep access logs, but drop the fields that can hold the token, in the proxy's static configuration:
+2. **Keep access logs, drop the fields that can hold the token,** in the proxy's static configuration:
    ```
+   --accesslog.format=json
    --accesslog.fields.names.RequestPath=drop
+   --accesslog.fields.names.RequestLine=drop
    --accesslog.fields.headers.defaultmode=drop
    ```
-   Check the installed version's access-log docs: field and header filtering may apply only to the JSON log format (`--accesslog.format=json`); the default common log format may still write the full request line. Step C's count of 0 is the real gate; the configuration is only the means.
-   `RequestPath` is the field that carries the query string (Traefik has no query-only redaction). `headers.defaultmode=drop` drops every request header field, `Referer` included; if some headers must be kept, set `defaultmode=keep` and add `--accesslog.fields.headers.names.Referer=drop` instead.
+   - Field filtering works **only with the JSON format**; the common log format always writes the full request line, query string included. `--accesslog.format=json` is therefore required.
+   - `RequestPath` and `RequestLine` both carry the query string (Traefik has no query-only redaction).
+   - `headers.defaultmode=drop` is already Traefik's default (request headers are not logged unless configured); it is listed so that nobody switches it to `keep`. If some headers must be kept, use `defaultmode=keep` **and** `--accesslog.fields.headers.names.Referer=drop`.
 
-Write down which option was used and the Traefik version.
+Write down which option was used and the Traefik version. Step C's count of 0 is the real gate; the configuration is only the means.
 
 **Step C — verify (read-only; Production Manager or founder).**
-1. Open, in a browser or with `curl -s -o /dev/null`, both of:
+1. Note the time. Open, in a browser or with `curl -s -o /dev/null`, both of:
    - `https://<dashboard-host>/?token_hash=REDACTCHECK<date>`
    - `https://<dashboard-host>/auth/confirm?token_hash=REDACTCHECK<date>&type=invite`
 
-   (The first is redirected to a clean `/login`; the second renders a "this link is invalid" page. Neither touches Supabase. `REDACTCHECK…` is not a real token.)
+   (The first is redirected to a clean `/login`; the second renders a page with a "Continue" button and is not submitted. Neither touches Supabase. `REDACTCHECK…` is not a real token.)
 2. Send one request with a marker `Referer`:
    `curl -s -o /dev/null -H "Referer: https://example.invalid/REFCHECK<date>" https://<dashboard-host>/login`
-3. Search the proxy's logs for the two markers:
-   `docker logs coolify-proxy --since 15m 2>&1 | grep -c -e REDACTCHECK<date> -e REFCHECK<date>`
-   (and any access-log file path set in the proxy configuration, if one is set).
-4. **Pass = 0.** Record the date, host, Traefik version, the option from Step B, and the count in the go-live evidence. Repeat for the second host.
+3. **Positive control first.** A count of 0 means nothing unless the log really received these requests. Confirm that the log (the file path from Step A; `docker logs coolify-proxy` only if no file path is set) has a line **newer than the test requests**. If buffering is on and there is none yet, send at least `bufferingsize` more plain requests (for example `curl -s -o /dev/null https://<dashboard-host>/login` in a loop) and check again. If access logs are off, record that instead and skip to step 5.
+4. Search that log for the markers, for example:
+   `docker exec coolify-proxy grep -c -e REDACTCHECK<date> -e REFCHECK<date> <access-log-file>`
+5. **Pass = 0 matches, with the positive control seen.** Record the date, host, Traefik version, log path, buffering, the option from Step B, the control and the count in the go-live evidence. Repeat for the second host.
 
 Re-run Step C on the monthly checklist and after any Coolify or Traefik upgrade (an upgrade can reset the proxy configuration).
 
@@ -72,6 +80,8 @@ Re-run Step C on the monthly checklist and after any Coolify or Traefik upgrade 
 In the Supabase dashboard (project `yocoljutbiizdbfraapx`) → Authentication:
 - **Sessions → Time-box user sessions = 7 days (168 h).** Decision recorded in ADR-0011 PR 4b notes (set by the founder 2026-12-08). This is an absolute lifetime counted from sign-in, not the separate "Inactivity timeout" setting: any session older than 7 days can no longer refresh, used or not, so an idle session dies too. The app's own 7-day check stays as a second layer.
 - Sign-ups disabled, only the email provider on, anonymous sign-ins off (also checked by the scheduled `/auth/v1/settings` workflow from PR 3).
+- **Secure password change: leave it ON.** With it on, Supabase may answer the set-password step with `reauthentication_needed`; the page then says a fresh link is needed. Verify the invite and reset flows on staging with it on; do not turn it off to make the flow work.
+- **Magic link / email-OTP sign-in is not used by the dashboard.** Note that GoTrue accepts `type=recovery` for a magic-link token and `type=invite` for a sign-up token, so the link type alone is not a control. The real controls are: sign-ups disabled, and the membership check (a user who is not a member gets no access).
 - Redirect URLs and email templates as in ADR-0011 §3 and §5.
 
 Record each monthly run as a dated evidence file under `docs/security/compliance/`.
