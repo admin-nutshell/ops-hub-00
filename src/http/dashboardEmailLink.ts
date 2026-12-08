@@ -17,12 +17,16 @@
  * Why three checks (PR 4 notes, source-confirmed): `verifyOtp` for invite and
  * recovery issues the session with amr method `otp`, the same as an email
  * OTP sign-in, so amr alone cannot prove "this session came from our link".
- * The marker can only be set by our own origin-checked POST (`__Host-`
- * cookies cannot be planted from another site or a sibling domain), and it
- * names the exact session it was issued for.
+ * The marker names the exact session it was issued for, and another site or
+ * a sibling domain cannot plant a `__Host-` cookie. It is NOT proof against
+ * the session's own holder: they can read their `session_id` and set the
+ * cookie themselves, and deleting it after use does not stop them setting it
+ * again. The gate's real strength today is therefore `amr` = `otp` only plus
+ * the 15-minute window, i.e. someone who has just proved control of the
+ * mailbox (Fable F3). A server-side consumed-session record is planned (4b-ii).
  */
 
-import { parseAmr, type AccessTokenClaims } from "./dashboardAuth";
+import { classifySignInError, parseAmr, type AccessTokenClaims } from "./dashboardAuth";
 
 export const EMAIL_LINK_TYPES = ["invite", "recovery"] as const;
 export type EmailLinkType = (typeof EMAIL_LINK_TYPES)[number];
@@ -129,4 +133,51 @@ export function validateNewPassword(
   }
   if (password !== confirm) return { ok: false, reason: "mismatch" };
   return { ok: true, value: password };
+}
+
+/** GoTrue codes that mean "this password is not acceptable" (the user can fix it). */
+const PASSWORD_ERROR_CODES: readonly string[] = ["weak_password", "same_password"];
+
+/**
+ * How `updateUser({ password })` failed (Fable F5):
+ *  - `unavailable`: 429, 5xx, no status, thrown → "not available", no audit;
+ *  - `password`: the password itself was refused (weak, same as before) →
+ *    the user may try another one;
+ *  - `refused`: anything else (`reauthentication_needed`, `session_not_found`,
+ *    a code-less 4xx, …) → the fixed "needs a fresh link" message, audited.
+ */
+export function classifyPasswordUpdateError(err: unknown): "unavailable" | "password" | "refused" {
+  if (classifySignInError(err) === "unavailable") return "unavailable";
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && PASSWORD_ERROR_CODES.includes(code) ? "password" : "refused";
+}
+
+export type EmailLinkOutcome =
+  | { kind: "ok" }
+  /** Supabase could not judge the link (429/5xx/network): not a failed link. */
+  | { kind: "unavailable" }
+  /** Supabase refused the link (expired, used, wrong type): no session exists. */
+  | { kind: "invalid" }
+  /**
+   * `verifyOtp` CREATED a session but its token failed our check (no
+   * `session_id`, `sub` mismatch, no marker possible). That session must be
+   * revoked, not left in the cookies (Fable F2).
+   */
+  | { kind: "session_check_failed" };
+
+/** Decide what `POST /auth/confirm` does after `verifyOtp` (pure; F2/F4). */
+export function decideEmailLinkOutcome(input: {
+  /** The thrown error, or the `error` `verifyOtp` returned; null if none. */
+  error: unknown;
+  /** `!error && !!data.session`: a session now exists in the cookie jar. */
+  sessionCreated: boolean;
+  /** The marker could be built from the new session's validated claims. */
+  markerOk: boolean;
+}): EmailLinkOutcome {
+  if (input.sessionCreated)
+    return input.markerOk ? { kind: "ok" } : { kind: "session_check_failed" };
+  if (input.error === null || input.error === undefined) return { kind: "invalid" };
+  return classifySignInError(input.error) === "unavailable"
+    ? { kind: "unavailable" }
+    : { kind: "invalid" };
 }
