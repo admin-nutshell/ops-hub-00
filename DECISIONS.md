@@ -9982,3 +9982,44 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   (not in the repo) and prod is blocked until it is pinned in a reviewed PR.
   DASHBOARD_ALLOWED_ORIGINS is deferred to the staging `enforce` step.
 -> docs/adr/0011-dashboard-user-accounts.md ("Results after PR 2 was applied", "PR 3 notes")
+
+### 2026-12-07 — ADR-0011 PR 3 applied on staging; PR 4 split into 4a/4b (Tech Lead)
+
+```
+2026-12-07 [Founder] PR 3 (#605) merged. Founder created the two GitHub secrets, ran the
+  settings check (green) and provision-dashboard-auth-env target=staging (green, no
+  leak). Staging dashboard app now has SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY,
+  DASHBOARD_AUTH=off, DASHBOARD_PUBLIC_URL. No redeploy; nothing reads them yet.
+2026-12-07 [Tech Lead] ADR-0011 PR 4 split for reviewability:
+  - 4a: flag, proxy.ts, route groups, sign-in/out, __Host- cookies, requireMember +
+    app.current_dashboard_user GUC + lazy profile, throttle, auth audit, 7-day check
+    with server-side revoke on the next request. `off` = today's behaviour (tested).
+  - 4b: POST-to-confirm /auth/confirm, set-password + N9, idle-expiry proof + optional
+    pg_cron file, §8 live RLS tests, Traefik redaction step. All before the first invite.
+  - /forgot-password stays in PR 5 per ADR §6.
+  Source-confirmed: amr survives refresh (7-day start is stable); invite/recovery
+  verifyOtp yields amr method "otp" (N9 in 4b needs a session-bound marker too).
+  Precondition recorded: prod has no DASHBOARD_AUTH row (unset = enforce); it must get
+  `off` before any prod dashboard redeploy after 4a.
+-> docs/adr/0011-dashboard-user-accounts.md ("PR 4 notes")
+2026-12-07 [Tech Lead] Security Lead (Fable) reviewed 4a at 1e92368: approve with
+  conditions. F1-F8 applied in 4a: dashboard image on Node 22 (backend unchanged); client
+  construction failures give 503 / "not available"; four-mode smoke script; same-origin
+  Referrer-Policy on auth pages; only 400 invalid_credentials counts as a failure; IPv6
+  keyed on /64; bounded pruning; profile row written at sign-in only; stronger static
+  checks; corrected rollback note. Hard gate recorded: the prod-UUID PR adds a
+  provision-ops-dashboard-prod.yml pre-flight (exactly one DASHBOARD_AUTH row) before any
+  prod dispatch. Moved to 4b: atomic reserve() + concurrency test (F3), break-glass
+  runbook (F4), hydrated /auth/confirm action (F5).
+2026-12-07 [Tech Lead] CodeRabbit (91ca988) fixes applied in 4a: atomic reserve()/settle()
+  brought forward from 4b (F3) with concurrency tests; failed revocations audited as
+  sign_out_failed / session_revoke_failed (cookies cleared regardless, one retry);
+  decoded token_hash keys scrubbed; audit pool-creation failure contained; smoke stops
+  its child before a setup exit. Still in 4b: F4 break-glass runbook, hydrated
+  /auth/confirm.
+2026-12-07 [Tech Lead] CodeRabbit re-review + Fable delta of 19cd4a4: revocation is
+  true only on a GoTrue confirmation (no error, session_not_found, user_not_found), via a
+  pure, unit-tested revokeSessionStrict(); cookies cleared locally regardless; anonymous
+  sign_out_failed audit when there is no validated session; 10 s timeout on every
+  Supabase call; extra throttle tests (shared bucket, stray settle).
+```

@@ -1,10 +1,11 @@
 import { Suspense } from "react";
-import { TopBar } from "../../components/TopBar";
-import { NavTabs } from "../../components/NavTabs";
-import { PanelSkeleton } from "../../components/Skeleton";
-import { ModelRoutingSection } from "../../components/settings/ModelRoutingSection";
-import { SlaSection } from "../../components/settings/SlaSection";
-import { FeatureFlagsSection } from "../../components/settings/FeatureFlagsSection";
+import { gatePage } from "@/components/AuthGate";
+import { TopBar } from "@/components/TopBar";
+import { NavTabs } from "@/components/NavTabs";
+import { PanelSkeleton } from "@/components/Skeleton";
+import { ModelRoutingSection } from "@/components/settings/ModelRoutingSection";
+import { SlaSection } from "@/components/settings/SlaSection";
+import { FeatureFlagsSection } from "@/components/settings/FeatureFlagsSection";
 
 // Force dynamic rendering. Unlike "/" (which Next.js infers is dynamic only
 // as a side effect of TopBar's `fetch(..., { cache: "no-store" })` call in
@@ -37,7 +38,11 @@ export const dynamic = "force-dynamic";
 // web/lib/apiClient.ts's friendlyWriteError. Feature flags have no such
 // dependency — that table and its write policy already existed before
 // Sprint 7.
-export default function SettingsPage() {
+export default async function SettingsPage() {
+  // ADR-0011 §1: page-level membership gate (no-op under DASHBOARD_AUTH=off).
+  const blocked = await gatePage();
+  if (blocked) return blocked;
+
   return (
     <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-8 pt-8 pb-[72px]">
       <Suspense fallback={<div className="h-14 animate-pulse rounded-xl bg-surface" />}>

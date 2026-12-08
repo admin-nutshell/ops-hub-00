@@ -1,0 +1,316 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
+import { describe, expect, it } from "vitest";
+import { PUBLIC_AUTH_PATHS } from "../dashboardAuth";
+
+/**
+ * ADR-0011 PR 4a — static checks over web/ (it has no test runner of its own;
+ * the decisions themselves are unit-tested in dashboardAuth.test.ts etc.).
+ *
+ * These pin the structural properties a reviewer would otherwise have to
+ * re-check by hand on every later PR:
+ *  - every page is either behind the membership gate or a listed public auth page;
+ *  - every API route goes through a writeQueries binding that gates first;
+ *  - under DASHBOARD_AUTH=off nothing new runs (proxy passthrough before any
+ *    client; requireMember returns before any lookup; TopBar markup unchanged);
+ *  - no browser Supabase client and no NEXT_PUBLIC_* Supabase config exist.
+ */
+
+const WEB = join(process.cwd(), "web");
+const APP = join(WEB, "app");
+
+function read(p: string): string {
+  return readFileSync(p, "utf8").replace(/\r\n/g, "\n");
+}
+
+function walk(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(dir)) {
+    if (name === "node_modules" || name === ".next") continue;
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) out.push(...walk(p));
+    else out.push(p);
+  }
+  return out;
+}
+
+const webFiles = walk(WEB).filter((p) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(p));
+const appFiles = walk(APP);
+const rel = (p: string) => relative(APP, p).split(sep).join("/");
+
+/** URL path of an app/ file: route groups `(x)` are dropped. */
+function urlPathOf(file: string): string {
+  const segs = rel(file)
+    .split("/")
+    .slice(0, -1)
+    .filter((s) => !/^\(.*\)$/.test(s));
+  return "/" + segs.join("/");
+}
+
+describe("route coverage: gated or explicitly public", () => {
+  const posix = (p: string) => p.split(sep).join("/");
+  // Any file Next would render as a page, whatever the extension (F7).
+  const pages = appFiles.filter((p) => /\/page\.(ts|tsx|js|jsx|mdx)$/.test(posix(p)));
+  const routes = appFiles.filter((p) => /\/route\.(ts|tsx|js|jsx)$/.test(posix(p)));
+  // Parallel-route fallbacks and templates also render content.
+  const otherRenderers = appFiles.filter((p) =>
+    /\/(default|template)\.(ts|tsx|js|jsx|mdx)$/.test(posix(p))
+  );
+
+  it("found the pages and routes (guards against a vacuous pass)", () => {
+    expect(pages.length).toBeGreaterThanOrEqual(3);
+    expect(routes.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("has no Pages Router directory (it would bypass the app/ route groups)", () => {
+    for (const d of ["pages", join("src", "pages")]) {
+      let exists = false;
+      try {
+        exists = statSync(join(WEB, d)).isDirectory();
+      } catch {
+        exists = false;
+      }
+      expect(exists, d).toBe(false);
+    }
+  });
+
+  it("any default.* or template.* sits inside (protected)", () => {
+    for (const p of otherRenderers) expect(rel(p).startsWith("(protected)/"), rel(p)).toBe(true);
+  });
+
+  it.each(pages.map((p) => [rel(p), p]))(
+    "page %s is in (protected) or is a public auth page in (auth)",
+    (_r, p) => {
+      const r = rel(p);
+      if (r.startsWith("(auth)/")) {
+        expect(PUBLIC_AUTH_PATHS).toContain(urlPathOf(p));
+      } else {
+        expect(r.startsWith("(protected)/")).toBe(true);
+        // Page-level gate too (a layout is not guaranteed to re-run on every navigation).
+        const src = read(p);
+        expect(src).toContain("const blocked = await gatePage();");
+        expect(src).toContain("if (blocked) return blocked;");
+        expect(src.indexOf("if (blocked) return blocked;")).toBeLessThan(src.indexOf("return ("));
+        // Never statically pre-rendered (a build-time render would skip the gate).
+        expect(src).toContain('export const dynamic = "force-dynamic";');
+      }
+    }
+  );
+
+  it("the (protected) layout gates its children", () => {
+    const src = read(join(APP, "(protected)", "layout.tsx"));
+    expect(src).toContain("const blocked = await gatePage();");
+    expect(src).toContain("if (blocked) return blocked;");
+  });
+
+  it("no page or route sits outside a route group except the API routes", () => {
+    for (const p of [...pages, ...routes]) {
+      const r = rel(p);
+      expect(r.startsWith("(protected)/") || r.startsWith("(auth)/") || r.startsWith("api/")).toBe(
+        true
+      );
+    }
+  });
+
+  it.each(routes.map((p) => [rel(p), p]))(
+    "API route %s only calls writeQueries bindings",
+    (_r, p) => {
+      const src = read(p);
+      expect(src).toMatch(/from "(\.\.\/)+lib\/writeQueries"/);
+      // Import allowlist (F7): nothing else can reach a database or a client.
+      const imports = [...src.matchAll(/^import [^;]*? from "([^"]+)";?$/gm)].map((m) => m[1]);
+      expect(imports.length).toBeGreaterThan(0);
+      for (const spec of imports) {
+        expect(
+          spec === "next/server" || /^(\.\.\/)+lib\/(writeQueries|apiRoute)$/.test(spec),
+          spec
+        ).toBe(true);
+      }
+      expect(src).not.toMatch(/\brequire\(|import\(/);
+    }
+  );
+
+  it('"use server" appears only in lib/authActions.ts', () => {
+    const users = webFiles
+      .filter((p) => /["']use server["']/.test(read(p)))
+      .map((p) => relative(WEB, p).split(sep).join("/"));
+    expect(users).toEqual(["lib/authActions.ts"]);
+  });
+
+  it("every exported writeQueries binding runs the membership gate first", () => {
+    const src = read(join(WEB, "lib", "writeQueries.ts"));
+    const fns = [...src.matchAll(/export async function (\w+)\([^)]*\) \{\n {2}(.*)\n/g)];
+    expect(fns.length).toBeGreaterThanOrEqual(6);
+    for (const m of fns) expect([m[1], m[2]]).toEqual([m[1], "await assertMember();"]);
+  });
+
+  it("writeQueries' origin check uses the enforce-aware allowlist rule", () => {
+    const src = read(join(WEB, "lib", "writeQueries.ts"));
+    expect(src).toContain("isTrustedAuthOrigin(");
+    expect(src).not.toMatch(/\bisTrustedOrigin\(/);
+  });
+});
+
+describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
+  it("proxy returns NextResponse.next() for passthrough before any Supabase client exists", () => {
+    const src = read(join(WEB, "proxy.ts"));
+    const pass = src.indexOf('case "passthrough":\n      return NextResponse.next();');
+    expect(pass).toBeGreaterThan(0);
+    expect(src.indexOf("createAuthClient(cfg")).toBeGreaterThan(pass);
+    expect(src.indexOf("validateSession(")).toBeGreaterThan(src.indexOf("createAuthClient(cfg"));
+  });
+
+  it("auth pages get the auth-page headers (Referrer-Policy same-origin, F5)", () => {
+    const src = read(join(WEB, "proxy.ts"));
+    expect(src).toContain(
+      'case "auth-page":\n      return withHeaders(NextResponse.next(), "auth-page");'
+    );
+  });
+
+  it("a client constructor failure is a 503 / UNAVAILABLE, never an unhandled 500 (F1)", () => {
+    const proxy = read(join(WEB, "proxy.ts"));
+    expect(proxy).toMatch(/try \{\n\s+supabase = createAuthClient\(cfg,/);
+    expect(proxy).toMatch(/\} catch \{\n[^}]*return unavailable\(pathname\);/);
+    const actions = read(join(WEB, "lib", "authActions.ts"));
+    const calls = [...actions.matchAll(/createAuthClient\(/g)].length;
+    const guarded = [
+      ...actions.matchAll(
+        /try \{\n(\s+jar = await requestCookieJar\(\);\n)?\s+supabase = createAuthClient\(/g
+      ),
+    ].length;
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(guarded).toBe(calls);
+  });
+
+  it("every Supabase call has a 10 s timeout (Fable F2 on 19cd4a4)", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    expect(core).toContain("global: { fetch: fetchWithTimeout },");
+    expect(core).toContain("const SUPABASE_TIMEOUT_MS = 10_000;");
+    expect(core).toContain("AbortSignal.timeout(SUPABASE_TIMEOUT_MS)");
+  });
+
+  it("revocation uses the strictly classified server call, never auth.signOut()", () => {
+    const core = read(join(WEB, "lib", "authCore.ts"));
+    const body = core.slice(core.indexOf("export async function revokeSession("));
+    expect(body).toContain("return revokeSessionStrict({");
+    expect(body).toContain('supabase.auth.admin.signOut(token, "local")');
+    expect(body).toContain("clearLocal: () => clearAuthCookies(cfg, jar),");
+    expect(core).not.toMatch(/\.auth\.signOut\(/);
+  });
+
+  it("revocation outcomes are audited as they happened, never assumed (CodeRabbit)", () => {
+    for (const f of ["proxy.ts", "lib/authActions.ts"]) {
+      const src = read(join(WEB, f));
+      // Every revoke goes through revokeSession(), which reports the server's answer.
+      expect(src, f).not.toMatch(/\.auth\.signOut\(/);
+      expect(src, f).toContain("revokeSession(supabase, cfg, jar)");
+    }
+    expect(read(join(WEB, "proxy.ts"))).toMatch(
+      /revoked \? "auth\.session_expired_revoked" : "auth\.session_revoke_failed"/
+    );
+    expect(read(join(WEB, "lib", "authActions.ts"))).toMatch(
+      /revoked \? "auth\.sign_out" : "auth\.sign_out_failed"/
+    );
+  });
+
+  it("an audit pool that cannot be created never replaces the action's result", () => {
+    const src = read(join(WEB, "lib", "authCore.ts"));
+    const body = src.slice(src.indexOf("export async function auditAuth("));
+    expect(body).toMatch(/try \{\n\s+pool = authPool\(\);\n\s+\} catch \{/);
+    expect(body.slice(0, body.indexOf("export async function revokeSession"))).not.toMatch(
+      /writeAuthAudit\(\s*authPool\(\)/
+    );
+  });
+
+  it("sign-in admits attempts with the atomic reserve() and always settles (F3)", () => {
+    const src = read(join(WEB, "lib", "authActions.ts"));
+    expect(src).toContain("if (!throttle.reserve(eKey, ipKey).allowed) {");
+    expect(src).not.toMatch(/throttle\.(check|recordFailure|recordSuccess)\(/);
+    expect(src).toMatch(/\} finally \{\n[^}]*throttle\.settle\(eKey, ipKey, attempt\.outcome\);/);
+  });
+
+  it("requireMember returns { kind: 'off' } as its first decision, before any client or query", () => {
+    const src = read(join(WEB, "lib", "auth.ts"));
+    const body = src.slice(src.indexOf("export const requireMember = cache(async"));
+    const lines = body
+      .split("\n")
+      .slice(1, 3)
+      .map((l) => l.trim());
+    expect(lines).toEqual([
+      "const cfg = getAuthConfig();",
+      'if (cfg.mode === "off") return { kind: "off" };',
+    ]);
+  });
+
+  it("the per-request gate never writes; only sign-in ensures the profile row (F8)", () => {
+    const auth = read(join(WEB, "lib", "auth.ts"));
+    expect(auth).toMatch(/checkMembershipAndEnsureProfile\([^;]*\{ ensureProfile: false \}/);
+    expect(auth).not.toContain("ensureProfile: true");
+    const actions = read(join(WEB, "lib", "authActions.ts"));
+    expect(actions).toMatch(/checkMembershipAndEnsureProfile\([^;]*\{ ensureProfile: true \}/);
+  });
+
+  it("TopBar renders today's exact markup unless a member is signed in", () => {
+    const src = read(join(WEB, "components", "TopBar.tsx"));
+    expect(src).toContain(
+      `) : (\n        <div className="text-right font-mono text-[11px] text-text-faint">\n          Read-only console · Sprint 6 (T-59)\n        </div>\n      )}`
+    );
+    expect(src).toMatch(/gate\.kind === "member" \?/);
+  });
+});
+
+describe("server-side only (ADR §1)", () => {
+  it("has no browser Supabase client and no NEXT_PUBLIC_* Supabase config", () => {
+    for (const p of webFiles) {
+      const src = read(p);
+      expect(src, relative(WEB, p)).not.toContain("createBrowserClient");
+      expect(src, relative(WEB, p)).not.toMatch(/NEXT_PUBLIC_[A-Z_]*(SUPABASE|DASHBOARD)/);
+    }
+  });
+
+  it("imports @supabase/* only from the server-only auth core", () => {
+    const importers = webFiles
+      .filter((p) => /from "@supabase\//.test(read(p)))
+      .map((p) => relative(WEB, p).split(sep).join("/"));
+    expect(importers).toEqual(["lib/authCore.ts"]);
+    expect(read(join(WEB, "lib", "authCore.ts")).startsWith('import "server-only";')).toBe(true);
+  });
+
+  it("every auth cookie write goes through hardenCookieOptions", () => {
+    const src = read(join(WEB, "lib", "authCore.ts"));
+    expect(src).toContain(
+      "jar.set(name, value, hardenCookieOptions(options as CookieOpts, cfg.maxAgeSeconds));"
+    );
+    expect(src).toContain("if (!isAuthCookieName(name, cookieName)) continue;");
+  });
+
+  it("auth code never logs or echoes credentials (F10)", () => {
+    for (const f of ["lib/auth.ts", "lib/authCore.ts", "lib/authActions.ts", "proxy.ts"]) {
+      const src = read(join(WEB, f));
+      for (const line of src
+        .split("\n")
+        .filter((l) => /console\.(log|info|warn|error|debug)/.test(l))) {
+        expect(line, f).not.toMatch(/email|password|token|cookie|\$\{/i);
+      }
+    }
+    const actions = read(join(WEB, "lib", "authActions.ts"));
+    // Every error returned to the browser is one of the fixed generic messages.
+    const returned = [...actions.matchAll(/return \{ error: ([^}]+) \}/g)].map((m) => m[1].trim());
+    expect(returned.length).toBeGreaterThanOrEqual(5);
+    for (const r of returned)
+      expect(["GENERIC_FAIL", "THROTTLED", "UNAVAILABLE", "NO_ACCESS"]).toContain(r);
+  });
+
+  it("web/tsconfig.json type-checks the new src/http files it imports", () => {
+    const ts = read(join(WEB, "tsconfig.json"));
+    for (const f of [
+      "dashboardAuth",
+      "authThrottle",
+      "dashboardAuthAudit",
+      "dashboardMembership",
+      "dashboardRevoke",
+    ]) {
+      expect(ts).toContain(`"../src/http/${f}.ts"`);
+    }
+  });
+});

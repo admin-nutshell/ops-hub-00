@@ -140,6 +140,7 @@ fn current_dashboard_user_id() returns uuid  LANGUAGE sql STABLE  SET search_pat
 | `DASHBOARD_PUBLIC_URL` | The per-environment base URL used for `redirectTo`, and the switch that turns on the auth pages (staging in PR 3, prod in PR 7). |
 | `DASHBOARD_ALLOWED_ORIGINS` | Mandatory under `enforce`. |
 | `DASHBOARD_SESSION_MAX_AGE_HOURS` | Default 168. |
+| `DASHBOARD_TRUST_XFF` | Added in PR 4a. Unset by default, which means the throttle uses one shared bucket. Set it to exactly `rightmost` only after the two §3 throttle facts are proven and recorded (see "PR 4 notes"). |
 
 - **Not needed: the service_role/secret key or the JWT secret.**
 - **Provisioning workflow** (PR 3):
@@ -437,3 +438,71 @@ PR 2 (#604) was merged. The founder applied both migration files in the Supabase
 - **Live auth mode is never overwritten.** The provisioning workflow refuses to run (nothing changed) if any existing `DASHBOARD_AUTH` row has a value other than `off`. A GitHub `environment:` with a required reviewer will be added to the workflow before the prod UUID is pinned.
 - **Prod dashboard app UUID.** It is not recorded in the repo; the T-70 app was deleted. The provisioning workflow has a placeholder for it and refuses prod until a reviewed follow-up PR pins the UUID. Before writing, the workflow also checks that each app's domain matches.
 - **`DASHBOARD_ALLOWED_ORIGINS`** is not set by PR 3, because the write guards already read it today. It must be set before staging moves to `enforce` (§6 step 6).
+
+### PR 4 notes (2026-12-07)
+
+**PR 4 is split into two PRs** so each is reviewable:
+- **PR 4a (this one):** the `DASHBOARD_AUTH` flag, `web/proxy.ts`, the `(protected)`/`(auth)` route groups, sign-in and sign-out, the `__Host-` cookies, `requireMember()` with the `app.current_dashboard_user` GUC and the lazy profile row, the throttle, auth audit rows, and the 7-day check with server-side revoke on the next request.
+- **PR 4b (next):**
+  - `GET`/`POST /auth/confirm` (POST-to-confirm);
+  - `/auth/set-password` with the N9 gate;
+  - the idle-session expiry proof, plus the pg_cron fallback as a separate founder-applied file used only if the plan lacks the session time-box;
+  - the §8 live RLS tests (GUC positive/negative controls; a claimless `authenticated` JWT reads zero rows);
+  - the Traefik query-string redaction step.
+
+  All of 4b must be merged before the first invite (§6 step 5).
+- **`/forgot-password` is not built in PR 4.** §6 puts that page in PR 5 ("only here"). PR 4a reserves the path as public and gives the throttle a bucket for it.
+
+**Facts confirmed from source, not memory:**
+- **`amr` survives refresh.** The 7-day start is taken from GoTrue's `amr`. That claim is built from the session's stored claims (`mfa_amr_claims`), and a refresh grant does not add or move a claim (`supabase/auth` `internal/tokens/service.go` → `GenerateAccessToken` → `CalculateAALAndAMR`), so the start does not reset on refresh. The app uses the earliest non-`token_refresh` timestamp and treats a missing or malformed `amr` as expired.
+- **N9 detail for PR 4b.** `verifyOtp` with type `invite` or `recovery` issues the session with amr method **`otp`**, not `invite`/`recovery` (`internal/api/verify.go`, `verifyPost` → `issueRefreshToken(..., models.OTP, ...)`). The amr method alone cannot tell invite, recovery and email OTP apart. PR 4b's gate therefore combines three checks:
+  - amr is `otp` only;
+  - the `otp` timestamp is recent;
+  - a short-lived, HttpOnly marker cookie, set by our own origin-checked `POST /auth/confirm`, is bound to the new session's `session_id`.
+- **`@supabase/ssr` 0.12.7 cookies.**
+  - `cookieOptions.name` becomes the storage key.
+  - Chunks are named `<name>.0`, `<name>.1`, …, so they keep the `__Host-` prefix.
+  - The library would otherwise write `httpOnly: false` and a 400-day `maxAge`. Every write therefore passes through `hardenCookieOptions`, which forces HttpOnly, Secure, SameSite=Lax, `Path=/`, no `Domain`, and a lifetime capped at the session max age.
+- **The cookie's `<env>` segment** comes from the `DASHBOARD_PUBLIC_URL` host (for example `ops-dashboard-staging` gives `__Host-ops-dash-staging-auth`). It is never taken from the request.
+- **Next 16.5 `proxy.ts`** runs in the Node.js runtime (the runtime option is not allowed there). Server Functions are POSTs to their page's route, so the proxy covers them; each action still re-checks on its own.
+
+**Behaviour under `DASHBOARD_AUTH=off` (the rollback state):**
+- Every non-auth path is passed through before any Supabase client exists: no network call, no cookie, no query.
+- `requireMember()` returns at once.
+- The write routes' origin check is exactly today's rule.
+- The audit actor for existing writes stays `"dashboard"` (PR 6 changes it).
+
+Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request carrying `token_hash` on any other path is sent to a clean `/login`. Unit tests and static tests pin all of this.
+
+**Preconditions before `enforce` on any app (owner: Production Manager, read-only checks):**
+1. **Throttle IP source.** `DASHBOARD_TRUST_XFF=rightmost` may be set only after two facts are proven and recorded:
+   - (1) the dashboard container publishes no host port, so it is reachable only through Traefik;
+   - (2) no CDN or other proxy sits in front of Traefik. A public DNS lookup should show the host resolving straight to the Coolify server.
+
+   Until both are recorded, the variable stays unset and the throttle uses one shared bucket plus the per-email cap (Fable ruling (b)).
+2. **Prod.** Prod has no `DASHBOARD_AUTH` row, because PR 3 refused prod over the UUID placeholder, and an unset flag means `enforce`. **Before any prod dashboard rebuild or redeploy after PR 4a is merged**, prod must get `DASHBOARD_AUTH=off` through the PR 3 workflow, once the prod UUID is pinned and the `environment:` reviewer is added. Otherwise prod returns 503 everywhere. Nothing redeploys the dashboard automatically (`main-deploy.yml` does not cover `web/**`), so this is a manual gate, not a race.
+3. **Staging `enforce` (§6 step 6)** also needs `DASHBOARD_ALLOWED_ORIGINS` set. Without it, everything is refused under `enforce`.
+4. **Traefik access logs** on both dashboard hosts must drop or redact query strings on every path, including `/` (§3 "Never log"). PR 4b adds the verification step. This must be done before the first invite.
+5. **Prod pre-flight (hard gate, F2).** The PR that pins the prod UUID also adds a pre-flight step to `provision-ops-dashboard-prod.yml`. It fails unless the prod app has **exactly one** `DASHBOARD_AUTH` row, checking the count only and never printing the value. No prod dashboard dispatch happens before that PR is merged. PR 4a does not edit that workflow.
+
+**Changes from the Security Lead review of PR 4a (Fable, 1e92368):**
+- **Node 22 for the dashboard image (F1).** `@supabase/supabase-js` 2.120 declares `engines: node >=22`. `web/Dockerfile` moves from `node:20-slim` to `node:22-slim`, and `web/package.json` declares `>=22`. The backend's root `Dockerfile`, the root `engines` (`>=20`) and the CI Node version are unchanged; CI never builds `web/`.
+- **A client that cannot be built is a 503, not a 500 (F1).** `createAuthClient(...)` is wrapped in `proxy.ts`, `signIn` and `signOut`. A failure gives 503 (`proxy`), "not available" (`signIn`) or a redirect to `/login` (`signOut`).
+- **Four-mode smoke (F1).** `scripts/smoke-dashboard-auth.mjs` runs the built standalone server once per mode (`off` today, `off` with staging config, flag unset, `enforce` with full config) and checks status codes, redirect targets and that no `Set-Cookie` is sent. It needs no database and no reachable Supabase.
+- **Referrer-Policy (F5).** Auth pages send `same-origin`; redirects and errors send `no-referrer`. Under `no-referrer` a form POST carries `Origin: null` (Fetch spec), which the Server Action origin check would refuse, so `no-referrer` on the login page would break sign-in. `same-origin` still sends nothing to another origin.
+- **Failure classification (F6).** Only HTTP 400 with `invalid_credentials` (or, with no code, GoTrue's fixed "Invalid login credentials" message) counts toward the throttle and is audited as `invalid_credentials`. Rate limits, server errors, network errors and unconfirmed email show "not available", are not counted and are not audited as a bad password.
+- **IPv6 keyed on the /64 (F6).** One client usually holds a whole /64, so a per-address key would be trivially rotated. An IPv4-mapped address is keyed as its IPv4 address. Pruning now bounds the IP windows and the audit markers too, never dropping the shared bucket.
+- **Profile row at sign-in only (F8).** The per-request gate (`requireMember`) is now read-only (`ensureProfile: false`); the lazy `profiles` insert runs only in `signIn` after the membership check passes. A connection whose `ROLLBACK` fails is destroyed (`release(err)`), not returned to the pool.
+- **Static checks (F7)** now also pin: `if (blocked) return blocked;` and `export const dynamic = "force-dynamic"` on every protected page; every page extension (`.js`/`.jsx`/`.mdx` too); no `pages/` directory; any `default.*`/`template.*` inside `(protected)`; an import allowlist for API routes (`next/server`, `lib/writeQueries`, `lib/apiRoute`); `"use server"` only in `lib/authActions.ts`.
+- **Rollback wording (F2).** Since PR 4a the code reads the auth rows, and an unset `DASHBOARD_AUTH` means `enforce`. Rollback is to keep or set `off`, never to delete the row (deleting it gives 503 everywhere). The note in `provision-dashboard-auth-env.yml` now says so.
+
+**Changes from the CodeRabbit review of PR 4a (91ca988):**
+- **Atomic reserve (F3, brought forward from 4b).** Sign-in now calls `reserve()`, which counts the attempt as in flight before the Supabase call; `settle()` then records a failure, clears the email on success, or counts nothing (`void`: Supabase unavailable, not a member). In-flight attempts count against the per-IP cap, and per email at most the free failures left (one at a time once backoff has started), so concurrent requests cannot overshoot either cap. `settle()` runs in a `finally`, so a redirect or an error cannot leak a slot. Unit tests cover parallel bursts.
+- **Revocation outcomes (tightened after the CodeRabbit re-review of 19cd4a4 and Fable's delta).** `revokeSessionStrict()` (`src/http/dashboardRevoke.ts`, unit-tested with a fake client) returns true **only** when GoTrue confirmed: `POST /logout?scope=local` with the user's access token answered without an error, or with `session_not_found` / `user_not_found`. No access token, `bad_jwt`, any other status or a thrown error is false. The call is `auth.admin.signOut(accessToken, "local")`, which in auth-js 2.120 is that user-level endpoint with the publishable key as `apikey` (no service key). It is retried once, strictly classified again. The cookies are then cleared locally through the cookie jar, whatever the answer. A failure is audited as `auth.sign_out_failed` / `auth.session_revoke_failed`, never as completed; a sign-out with no validated session that is not confirmed is audited anonymously, once per throttle window. For an expired session a kept refresh token cannot get back in, since the same 7-day check denies it again.
+- **Supabase call timeout (Fable F2 on 19cd4a4).** The auth client's `fetch` aborts after 10 s, so a hung Supabase call cannot hold a throttle slot or a proxy request indefinitely.
+- **Encoded `token_hash`.** The stray-token scrub also compares decoded query keys (`%74oken_hash`, `token%5Fhash`).
+- **Audit never replaces the result.** A pool that cannot be created is handled like any other audit write failure.
+
+**Added to PR 4b's scope by the Security Lead review:**
+- **Break-glass runbook (F4).** The throttle is in memory, so restarting the dashboard clears it. Document that as the founder's unlock path. Consider an `(email, IP)` key once `DASHBOARD_TRUST_XFF=rightmost` is proven, so one attacker cannot lock the founder's email out from everywhere.
+- **`/auth/confirm` must be a hydrated Server Action (F5).** Its "Continue" button posts through a client-hydrated form, so the request carries a real `Origin` header under the auth pages' `same-origin` policy.
