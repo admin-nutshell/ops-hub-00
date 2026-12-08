@@ -3,6 +3,8 @@ import {
   SET_PASSWORD_WINDOW_SECONDS,
   buildSetPasswordMarker,
   checkSetPasswordGate,
+  classifyPasswordUpdateError,
+  decideEmailLinkOutcome,
   markerCookieNameFor,
   parseEmailLinkInput,
   parseSetPasswordMarker,
@@ -118,5 +120,61 @@ describe("validateNewPassword", () => {
     expect(validateNewPassword(long, long)).toEqual({ ok: false, reason: "too_long" });
     expect(validateNewPassword(good, good + "x")).toEqual({ ok: false, reason: "mismatch" });
     expect(validateNewPassword(null, good)).toEqual({ ok: false, reason: "mismatch" });
+  });
+});
+
+describe("decideEmailLinkOutcome (F2/F4)", () => {
+  it("a created session that passes our check is ok; one that fails must be revoked", () => {
+    expect(decideEmailLinkOutcome({ error: null, sessionCreated: true, markerOk: true })).toEqual({
+      kind: "ok",
+    });
+    expect(decideEmailLinkOutcome({ error: null, sessionCreated: true, markerOk: false })).toEqual({
+      kind: "session_check_failed",
+    });
+    // A throw after the session was created still revokes it.
+    expect(
+      decideEmailLinkOutcome({ error: new Error("x"), sessionCreated: true, markerOk: false })
+    ).toEqual({ kind: "session_check_failed" });
+  });
+  it("Supabase unable to judge the link is 'unavailable', not a failed link", () => {
+    for (const error of [
+      { status: 429, code: "over_request_rate_limit" },
+      { status: 503 },
+      new Error("network"),
+    ]) {
+      expect(decideEmailLinkOutcome({ error, sessionCreated: false, markerOk: false })).toEqual({
+        kind: "unavailable",
+      });
+    }
+  });
+  it("a refused link, or no error and no session, is 'invalid'", () => {
+    expect(
+      decideEmailLinkOutcome({
+        error: { status: 403, code: "otp_expired" },
+        sessionCreated: false,
+        markerOk: false,
+      })
+    ).toEqual({ kind: "invalid" });
+    expect(decideEmailLinkOutcome({ error: null, sessionCreated: false, markerOk: false })).toEqual(
+      {
+        kind: "invalid",
+      }
+    );
+  });
+});
+
+describe("classifyPasswordUpdateError (F5)", () => {
+  it.each([
+    [{ status: 422, code: "weak_password" }, "password"],
+    [{ status: 422, code: "same_password" }, "password"],
+    [{ status: 401, code: "reauthentication_needed" }, "refused"],
+    [{ status: 403, code: "session_not_found" }, "refused"],
+    [{ status: 400 }, "refused"],
+    [{ status: 429, code: "over_request_rate_limit" }, "unavailable"],
+    [{ status: 500 }, "unavailable"],
+    [new Error("network"), "unavailable"],
+    [null, "unavailable"],
+  ])("%j → %s", (err, want) => {
+    expect(classifyPasswordUpdateError(err)).toBe(want);
   });
 });

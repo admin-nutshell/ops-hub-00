@@ -16,6 +16,8 @@ import {
 import {
   SET_PASSWORD_WINDOW_SECONDS,
   buildSetPasswordMarker,
+  classifyPasswordUpdateError,
+  decideEmailLinkOutcome,
   parseEmailLinkInput,
   validateNewPassword,
 } from "../../src/http/dashboardEmailLink";
@@ -144,12 +146,17 @@ async function attemptSignIn(
   }
 
   if (!userId) {
+    // Only the shape-checked status and GoTrue code are logged, never the
+    // message or the email (F7: `rejected` too, so a misconfiguration that
+    // answers every sign-in with the same 4xx is visible).
+    const f = signInErrorLogFields(rawError);
     if (failure === "unavailable") {
-      // 429, 5xx, network, …: not counted, not audited as a failure. Only the
-      // shape-checked status and GoTrue code are logged, never the message.
-      const f = signInErrorLogFields(rawError);
+      // 429, 5xx, network, …: not counted, not audited as a failure.
       console.error("[dashboard-auth] sign-in unavailable: status " + f.status + " code " + f.code);
       return { error: UNAVAILABLE };
+    }
+    if (failure === "rejected") {
+      console.error("[dashboard-auth] sign-in rejected: status " + f.status + " code " + f.code);
     }
     // A wrong password, or another 4xx the server gave for THIS attempt:
     // counted, audited with its own reason, shown the same generic message.
@@ -265,6 +272,34 @@ export async function confirmEmailLink(
   const markerName = markerCookieName(cfg);
   if (!markerName) return { error: LINK_UNAVAILABLE };
 
+  // F4: the POST is behind the per-IP / shared bucket (no email to key on).
+  // Only a link Supabase refused counts; settleIp runs exactly once below.
+  const h = await headers();
+  const throttle = authThrottle();
+  const ipKey = clientIpKey(h.get("x-forwarded-for"), parseTrustXff(process.env.DASHBOARD_TRUST_XFF));
+  if (!throttle.reserveIp(ipKey).allowed) {
+    if (throttle.shouldAudit("throttled", ipKey)) {
+      await auditAuth(cfg, "auth.sign_in_throttled", null, { reason: "email_link" });
+    }
+    return { error: THROTTLED };
+  }
+  let ipOutcome: AttemptOutcome = "void";
+  try {
+    return await verifyEmailLink(cfg, input.value, markerName, (o) => {
+      ipOutcome = o;
+    });
+  } finally {
+    // Also runs when verifyEmailLink redirects (redirect() throws).
+    throttle.settleIp(ipKey, ipOutcome);
+  }
+}
+
+async function verifyEmailLink(
+  cfg: ReturnType<typeof getAuthConfig>,
+  link: { tokenHash: string; type: "invite" | "recovery" },
+  markerName: string,
+  setOutcome: (o: AttemptOutcome) => void
+): Promise<ConfirmState> {
   let supabase: ReturnType<typeof createAuthClient>;
   let jar: CookieAdapter;
   try {
@@ -274,29 +309,58 @@ export async function confirmEmailLink(
     return { error: LINK_UNAVAILABLE };
   }
 
-  let sessionId: string | null = null;
+  // `created` is tracked OUTSIDE the try: once verifyOtp has returned a
+  // session, it sits in the cookie jar and must be revoked on any failure (F2).
+  let created = false;
+  let verifyError: unknown = null;
   let userId: string | null = null;
+  let marker: string | null = null;
   try {
     const { data, error } = await supabase.auth.verifyOtp({
-      token_hash: input.value.tokenHash,
-      type: input.value.type,
+      token_hash: link.tokenHash,
+      type: link.type,
     });
+    verifyError = error ?? null;
+    created = !error && !!data.session;
+    userId = data.user?.id ?? null;
     const token = data.session?.access_token;
-    if (!error && token) {
+    if (created && token) {
       const claims = decodeJwtPayloadUnverified(token);
-      if (claims && typeof claims.session_id === "string" && claims.sub === data.user?.id) {
-        sessionId = claims.session_id;
-        userId = data.user?.id ?? null;
+      if (claims && typeof claims.session_id === "string" && userId && claims.sub === userId) {
+        marker = buildSetPasswordMarker(link.type, claims.session_id);
       }
     }
-  } catch {
-    sessionId = null;
+  } catch (err) {
+    if (!created) verifyError = err;
+    marker = null;
   }
 
-  const marker = sessionId ? buildSetPasswordMarker(input.value.type, sessionId) : null;
-  if (!marker || !userId) {
+  const outcome = decideEmailLinkOutcome({
+    error: verifyError,
+    sessionCreated: created,
+    markerOk: marker !== null && userId !== null,
+  });
+
+  if (outcome.kind === "unavailable") {
+    // Supabase could not judge the link: not counted, not audited as a failed link.
+    const f = signInErrorLogFields(verifyError);
+    console.error("[dashboard-auth] link check unavailable: status " + f.status + " code " + f.code);
+    return { error: LINK_UNAVAILABLE };
+  }
+  if (outcome.kind === "invalid") {
+    setOutcome("failure");
     if (authThrottle().shouldAudit("anon", "email_link_failed")) {
-      await auditAuth(cfg, "auth.email_link_failed", null, { reason: input.value.type });
+      await auditAuth(cfg, "auth.email_link_failed", null, { reason: link.type });
+    }
+    return { error: LINK_INVALID };
+  }
+  if (outcome.kind === "session_check_failed" || marker === null || userId === null) {
+    // A session exists but failed our check: revoke it (strict) and clear the
+    // cookies, and say what actually happened.
+    const revoked = await revokeSession(supabase, cfg, jar);
+    await auditAuth(cfg, "auth.email_link_failed", userId, { reason: "session_check_failed" });
+    if (!revoked) {
+      await auditAuth(cfg, "auth.session_revoke_failed", userId, { reason: "session_check_failed" });
     }
     return { error: LINK_INVALID };
   }
@@ -306,7 +370,7 @@ export async function confirmEmailLink(
     marker,
     hardenCookieOptions({ maxAge: SET_PASSWORD_WINDOW_SECONDS }, cfg.maxAgeSeconds)
   );
-  await auditAuth(cfg, "auth.email_link_verified", userId, { reason: input.value.type });
+  await auditAuth(cfg, "auth.email_link_verified", userId, { reason: link.type });
   redirect("/auth/set-password");
 }
 
@@ -329,8 +393,9 @@ export async function setPassword(
   // N9 again: the action is callable directly, so the page's check is not enough.
   const gate = await setPasswordGate();
   if (!gate.ok) {
-    if (authThrottle().shouldAudit("anon", "set_password_refused")) {
-      await auditAuth(cfg, "auth.set_password_refused", null, { reason: gate.reason });
+    // F5: a validated session is audited (and rate-limited) under its user id.
+    if (authThrottle().shouldAudit("set_password_refused", gate.userId ?? "anon")) {
+      await auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: gate.reason });
     }
     return { error: SETPW_REFUSED };
   }
@@ -349,15 +414,27 @@ export async function setPassword(
     return { error: UNAVAILABLE };
   }
 
+  let updateError: unknown = null;
   try {
     const { error } = await supabase.auth.updateUser({ password: pw.value });
-    if (error && classifySignInError(error) === "unavailable") return { error: UNAVAILABLE };
-    if (error) return { error: SETPW_REJECTED }; // e.g. weak_password, same_password
-  } catch {
-    return { error: UNAVAILABLE };
+    updateError = error ?? null;
+  } catch (err) {
+    updateError = err ?? new Error("thrown");
+  }
+  if (updateError !== null) {
+    // F5: status + code only; never the message or the password.
+    const f = signInErrorLogFields(updateError);
+    console.error("[dashboard-auth] credential update refused: status " + f.status + " code " + f.code);
+    const kind = classifyPasswordUpdateError(updateError);
+    if (kind === "unavailable") return { error: UNAVAILABLE };
+    if (kind === "password") return { error: SETPW_REJECTED }; // weak_password, same_password
+    // reauthentication_needed, session_not_found, …: not the password's fault.
+    await auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: "update_refused" });
+    return { error: SETPW_REFUSED };
   }
 
-  // The marker is single-use: delete it now that the password is set.
+  // Delete the marker now that the password is set. (A cookie the client
+  // could set again; a server-side consumed-session record is 4b-ii, F3.)
   const markerName = markerCookieName(cfg);
   if (markerName) jar.set(markerName, "", hardenCookieOptions({ maxAge: 0 }, cfg.maxAgeSeconds));
 
@@ -370,6 +447,11 @@ export async function setPassword(
     gate.userId,
     { reason: othersRevoked ? "others_revoked" : "others_revoke_failed" }
   );
+  // F8: a failed revoke of the other sessions gets its own row, so it is
+  // found by the same query as every other failed revocation.
+  if (!othersRevoked) {
+    await auditAuth(cfg, "auth.session_revoke_failed", gate.userId, { scope: "others" });
+  }
 
   let member = false;
   try {

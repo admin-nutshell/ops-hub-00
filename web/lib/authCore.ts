@@ -181,19 +181,9 @@ export function clearAuthCookies(cfg: AuthConfig, jar: CookieAdapter): void {
 }
 
 /**
- * Revoke THIS session's refresh token server-side (scope local) and return
- * true ONLY when GoTrue confirmed it (see src/http/dashboardRevoke.ts). The
- * call is `auth.admin.signOut(accessToken, "local")`: despite the namespace it
- * is `POST /logout?scope=local` with the USER's access token as the bearer and
- * the publishable key as `apikey` (auth-js 2.120 GoTrueAdminApi.signOut), so
- * no service key is involved, and unlike `auth.signOut()` it returns every
- * error instead of treating some as success. The cookies are then cleared
- * locally through the jar, whatever the server said.
- */
-/**
  * Revoke every OTHER session of the signed-in user (scope `others`), after a
- * password is set or reset. Same strict reading as revokeSession; the
- * current session and its cookies are untouched.
+ * password is set or reset. Same strict reading as revokeSession, two
+ * attempts (Fable F8); the current session and its cookies are untouched.
  */
 export async function revokeOtherSessions(supabase: SupabaseClient): Promise<boolean> {
   return revokeSessionStrict(
@@ -210,10 +200,20 @@ export async function revokeOtherSessions(supabase: SupabaseClient): Promise<boo
       },
       clearLocal: () => undefined,
     },
-    1
+    2
   );
 }
 
+/**
+ * Revoke THIS session's refresh token server-side (scope local) and return
+ * true ONLY when GoTrue confirmed it (see src/http/dashboardRevoke.ts). The
+ * call is `auth.admin.signOut(accessToken, "local")`: despite the namespace it
+ * is `POST /logout?scope=local` with the USER's access token as the bearer and
+ * the publishable key as `apikey` (auth-js 2.120 GoTrueAdminApi.signOut), so
+ * no service key is involved, and unlike `auth.signOut()` it returns every
+ * error instead of treating some as success. The cookies are then cleared
+ * locally through the jar, whatever the server said.
+ */
 export async function revokeSession(
   supabase: SupabaseClient,
   cfg: AuthConfig,

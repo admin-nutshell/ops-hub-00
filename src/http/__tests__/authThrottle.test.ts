@@ -248,3 +248,36 @@ describe("AuthThrottle", () => {
     });
   });
 });
+
+describe("reserveIp / settleIp (PR 4b F4: email-link POST)", () => {
+  const limits = { ...DEFAULT_LIMITS, ipMaxFailures: 3, sharedMaxFailures: 4 };
+
+  it("admits up to the IP cap counting in-flight attempts, and frees on settle", () => {
+    const c = clock();
+    const t = new AuthThrottle(limits, c.now);
+    const ip = "ip:203.0.113.9";
+    expect([1, 2, 3, 4].map(() => t.reserveIp(ip).allowed)).toEqual([true, true, true, false]);
+    t.settleIp(ip, "void");
+    expect(t.reserveIp(ip).allowed).toBe(true);
+    t.settleIp(ip, "void");
+    t.settleIp(ip, "void");
+    t.settleIp(ip, "void");
+    expect(t.inFlight()).toBe(0);
+  });
+
+  it("failures fill the window; the window expiry frees it; no email lock is involved", () => {
+    const c = clock();
+    const t = new AuthThrottle(limits, c.now);
+    for (let i = 0; i < 4; i += 1) {
+      expect(t.reserveIp(SHARED_BUCKET).allowed).toBe(true);
+      t.settleIp(SHARED_BUCKET, "failure");
+    }
+    const v = t.reserveIp(SHARED_BUCKET);
+    expect(v.allowed).toBe(false);
+    if (!v.allowed) expect(v.retryAfterMs).toBe(limits.ipWindowMs);
+    // The same bucket also gates sign-in (shared with reserve()).
+    expect(t.reserve(emailKey("a@b.c"), SHARED_BUCKET).allowed).toBe(false);
+    c.advance(limits.ipWindowMs);
+    expect(t.reserveIp(SHARED_BUCKET).allowed).toBe(true);
+  });
+});

@@ -484,7 +484,7 @@ export function classifySignInError(err: unknown): SignInErrorClass {
 }
 
 /**
- * Fields safe to log for an `unavailable` sign-in error: the HTTP status and
+ * Fields safe to log for an `unavailable` or `rejected` auth error: the HTTP status and
  * GoTrue's error code only, each shape-checked; never the message (it can
  * echo input), never the email.
  */
