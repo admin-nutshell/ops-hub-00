@@ -10022,4 +10022,17 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   pure, unit-tested revokeSessionStrict(); cookies cleared locally regardless; anonymous
   sign_out_failed audit when there is no validated session; 10 s timeout on every
   Supabase call; extra throttle tests (shared bucket, stray settle).
+2026-12-07 [Tech Lead] ADR-0011 PR 4a merged (#606, 5afac27). PR 4b split: 4b-i =
+  GET/POST /auth/confirm (hydrated Server Action, Referrer-Policy strict-origin as a third
+  header kind), /auth/set-password with the N9 gate (amr otp only, <=15 min, __Host- marker
+  cookie bound to session_id; checked on page and action; others revoked; then
+  checkMembershipAndEnsureProfile ensureProfile:true), three sign-in error classes
+  (invalid_credentials / rejected / unavailable), Fable fast-follows (a)-(d), break-glass +
+  Traefik (query string + Referer) runbook docs/runbooks/dashboard-auth.md. 4b-ii = §8 live
+  RLS tests (dispatch-only) + idle-session expiry test.
+2026-12-07 [Founder] Supabase "Time-box user sessions" is available on the plan: time-box =
+  7 days (168 h), set by the founder 2026-12-08 (scheduled, not yet verified), is the
+  idle-expiry mechanism (absolute lifetime from sign-in, so idle sessions die too). pg_cron
+  fallback not built. App-side 7-day check kept as defence in depth. Setting added to the
+  monthly checklist and to §6 step 5 (before the first invite). → ADR-0011 PR 4b notes
 ```

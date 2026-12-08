@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ADR-0011 PR 4a — four-mode smoke test of the BUILT dashboard (standalone
+// ADR-0011 PR 4a/4b — four-mode smoke test of the BUILT dashboard (standalone
 // output, the same `node web/server.js` the Docker image runs).
 //
 // It starts the server once per mode with fake, non-secret config (no
@@ -41,6 +41,8 @@ const MODES = {
       "/settings": [200],
       "/login": [404],
       "/?token_hash=x&type=recovery": [200],
+      "/auth/confirm?token_hash=x": [404],
+      "/auth/set-password": [404],
       "POST /api/settings/sla": [400],
     },
   },
@@ -57,6 +59,8 @@ const MODES = {
       "/settings": [200],
       "/login": [200, undefined, "same-origin"],
       "/?token_hash=x&type=recovery": [303, "/login", "no-referrer"],
+      "/auth/confirm?token_hash=x": [200, undefined, "strict-origin"],
+      "/auth/set-password": [200, undefined, "same-origin"],
       "POST /api/settings/sla": [400],
     },
   },
@@ -67,6 +71,8 @@ const MODES = {
       "/settings": [503],
       "/login": [503],
       "/?token_hash=x&type=recovery": [503],
+      "/auth/confirm?token_hash=x": [503],
+      "/auth/set-password": [503],
       "POST /api/settings/sla": [503],
     },
   },
@@ -86,6 +92,13 @@ const MODES = {
       // carry `Origin: null` and be refused (ADR-0011 PR 4 notes, F5).
       "/login": [200, undefined, "same-origin"],
       "/?token_hash=x&type=recovery": [303, "/login", "no-referrer"],
+      // PR 4b: the email-link page renders (never consumes the token) with
+      // strict-origin; a shape-invalid and a well-shaped hash both get 200.
+      "/auth/confirm?token_hash=x": [200, undefined, "strict-origin"],
+      "/auth/confirm?token_hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&type=invite":
+        [200, undefined, "strict-origin"],
+      // No session, no marker: the N9 gate refuses, the page still renders.
+      "/auth/set-password": [200, undefined, "same-origin"],
       "POST /api/settings/sla": [401],
     },
   },

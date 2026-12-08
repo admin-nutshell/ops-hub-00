@@ -7,8 +7,18 @@ import {
   classifySignInError,
   isTrustedAuthOrigin,
   safeNextPath,
+  signInErrorLogFields,
   validateLoginInput,
+  decodeJwtPayloadUnverified,
+  hardenCookieOptions,
+  type SignInErrorClass,
 } from "../../src/http/dashboardAuth";
+import {
+  SET_PASSWORD_WINDOW_SECONDS,
+  buildSetPasswordMarker,
+  parseEmailLinkInput,
+  validateNewPassword,
+} from "../../src/http/dashboardEmailLink";
 import { clientIpKey, emailKey, parseTrustXff } from "../../src/http/authThrottle";
 import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembership";
 import {
@@ -17,8 +27,11 @@ import {
   authThrottle,
   createAuthClient,
   getAuthConfig,
+  markerCookieName,
   requestCookieJar,
+  revokeOtherSessions,
   revokeSession,
+  setPasswordGate,
   validateSession,
   type CookieAdapter,
 } from "./auth";
@@ -74,23 +87,32 @@ export async function signIn(_prev: LoginState, form: FormData): Promise<LoginSt
     }
     return { error: THROTTLED };
   }
-  const attempt: { outcome: AttemptOutcome } = { outcome: "void" };
+  const attempt: { outcome: AttemptOutcome; reason: FailureReason } = {
+    outcome: "void",
+    reason: "invalid_credentials",
+  };
   try {
-    return await attemptSignIn(cfg, input.value, next, (o) => (attempt.outcome = o));
+    return await attemptSignIn(cfg, input.value, next, (o, reason) => {
+      attempt.outcome = o;
+      if (reason) attempt.reason = reason;
+    });
   } finally {
     // Also runs when attemptSignIn redirects (redirect() throws).
     throttle.settle(eKey, ipKey, attempt.outcome);
     if (attempt.outcome === "failure" && throttle.shouldAudit("failed", ipKey)) {
-      await auditAuth(cfg, "auth.sign_in_failed", null, { reason: "invalid_credentials" });
+      await auditAuth(cfg, "auth.sign_in_failed", null, { reason: attempt.reason });
     }
   }
 }
+
+/** Audit reason for a counted failure: a wrong password, or another 4xx answer. */
+type FailureReason = Exclude<SignInErrorClass, "unavailable">;
 
 async function attemptSignIn(
   cfg: ReturnType<typeof getAuthConfig>,
   creds: { email: string; password: string },
   next: string,
-  setOutcome: (o: AttemptOutcome) => void
+  setOutcome: (o: AttemptOutcome, reason?: FailureReason) => void
 ): Promise<LoginState> {
   const projectId = cfg.projectId;
   if (!projectId) return { error: UNAVAILABLE }; // already checked by signIn; keeps the type narrow
@@ -104,23 +126,34 @@ async function attemptSignIn(
   }
 
   let userId: string | null = null;
-  let failure: "invalid_credentials" | "unavailable" | null = null;
+  let failure: SignInErrorClass = "unavailable";
+  let rawError: unknown = null;
   try {
     const { data, error } = await supabase.auth.signInWithPassword({
       email: creds.email,
       password: creds.password,
     });
     if (!error && data.user) userId = data.user.id;
-    else failure = classifySignInError(error);
-  } catch {
+    else if (error) {
+      failure = classifySignInError(error);
+      rawError = error;
+    }
+  } catch (err) {
     failure = "unavailable";
+    rawError = err;
   }
 
   if (!userId) {
-    // Supabase errors other than a wrong password (429, 5xx, network, …) are
-    // not counted as failures and not audited as invalid_credentials.
-    if (failure !== "invalid_credentials") return { error: UNAVAILABLE };
-    setOutcome("failure");
+    if (failure === "unavailable") {
+      // 429, 5xx, network, …: not counted, not audited as a failure. Only the
+      // shape-checked status and GoTrue code are logged, never the message.
+      const f = signInErrorLogFields(rawError);
+      console.error("[dashboard-auth] sign-in unavailable: status " + f.status + " code " + f.code);
+      return { error: UNAVAILABLE };
+    }
+    // A wrong password, or another 4xx the server gave for THIS attempt:
+    // counted, audited with its own reason, shown the same generic message.
+    setOutcome("failure", failure);
     return { error: GENERIC_FAIL };
   }
 
@@ -185,13 +218,175 @@ export async function signOut(): Promise<void> {
       scope: "local",
       ...(revoked ? {} : { reason: "revoke_failed" }),
     });
-  } else if (!revoked && authThrottle().shouldAudit("anon", "sign_out_failed")) {
-    // No validated session (so no user to name) and nothing confirmed revoked:
-    // still recorded, as anonymous, once per throttle window.
-    await auditAuth(cfg, "auth.sign_out_failed", null, {
+  } else if (authThrottle().shouldAudit("anon", revoked ? "sign_out" : "sign_out_failed")) {
+    // No validated session, so no user to name: recorded as anonymous, at most
+    // once per throttle window, with the outcome that actually happened
+    // (Fable fast-follow (c), PR 4b).
+    await auditAuth(cfg, revoked ? "auth.sign_out" : "auth.sign_out_failed", null, {
       scope: "local",
       reason: "no_valid_session",
     });
   }
   redirect("/login");
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0011 PR 4b — email links (/auth/confirm) and set-password (N9)
+// ---------------------------------------------------------------------------
+
+export type ConfirmState = { error: string | null };
+export type SetPasswordState = { error: string | null; done?: "no_access" };
+
+const LINK_INVALID = "This link is invalid or has expired. Ask for a new one.";
+const LINK_UNAVAILABLE = "This link cannot be used right now. Try again in a few minutes.";
+const SETPW_REFUSED = "This page needs a fresh link from your email. Open the newest link and try again.";
+const SETPW_TOO_SHORT = "Use at least 14 characters.";
+const SETPW_TOO_LONG = "That password is too long (72 bytes maximum).";
+const SETPW_MISMATCH = "The two passwords do not match.";
+const SETPW_REJECTED = "That password cannot be used. Choose a different one.";
+const SETPW_NO_ACCESS =
+  "Your password is set, but this account does not have access to this dashboard yet.";
+
+/**
+ * POST half of /auth/confirm (C4). Consumes the email-link token with
+ * `verifyOtp` (invite/recovery only), binds a short-lived HttpOnly marker
+ * cookie to the NEW session, and redirects 303 to a clean /auth/set-password.
+ * The GET half (the page) never calls this; a link scanner cannot.
+ */
+export async function confirmEmailLink(
+  _prev: ConfirmState,
+  form: FormData
+): Promise<ConfirmState> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg)) return { error: LINK_UNAVAILABLE };
+  if (!(await originOk())) return { error: LINK_UNAVAILABLE };
+  const input = parseEmailLinkInput(form.get("token_hash"), form.get("type"));
+  if (!input.ok) return { error: LINK_INVALID };
+  const markerName = markerCookieName(cfg);
+  if (!markerName) return { error: LINK_UNAVAILABLE };
+
+  let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
+  try {
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
+  } catch {
+    return { error: LINK_UNAVAILABLE };
+  }
+
+  let sessionId: string | null = null;
+  let userId: string | null = null;
+  try {
+    const { data, error } = await supabase.auth.verifyOtp({
+      token_hash: input.value.tokenHash,
+      type: input.value.type,
+    });
+    const token = data.session?.access_token;
+    if (!error && token) {
+      const claims = decodeJwtPayloadUnverified(token);
+      if (claims && typeof claims.session_id === "string" && claims.sub === data.user?.id) {
+        sessionId = claims.session_id;
+        userId = data.user?.id ?? null;
+      }
+    }
+  } catch {
+    sessionId = null;
+  }
+
+  const marker = sessionId ? buildSetPasswordMarker(input.value.type, sessionId) : null;
+  if (!marker || !userId) {
+    if (authThrottle().shouldAudit("anon", "email_link_failed")) {
+      await auditAuth(cfg, "auth.email_link_failed", null, { reason: input.value.type });
+    }
+    return { error: LINK_INVALID };
+  }
+
+  jar.set(
+    markerName,
+    marker,
+    hardenCookieOptions({ maxAge: SET_PASSWORD_WINDOW_SECONDS }, cfg.maxAgeSeconds)
+  );
+  await auditAuth(cfg, "auth.email_link_verified", userId, { reason: input.value.type });
+  redirect("/auth/set-password");
+}
+
+/**
+ * Set the password for a session that passed N9. Then: revoke the user's
+ * OTHER sessions (a reset must end them), delete the marker, and check
+ * membership. A member gets the lazy profile row and goes to the dashboard;
+ * a non-member's new session is revoked and they are told the password is
+ * set but there is no access yet (the founder runs the bootstrap SQL).
+ */
+export async function setPassword(
+  _prev: SetPasswordState,
+  form: FormData
+): Promise<SetPasswordState> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg) || !cfg.projectId) return { error: UNAVAILABLE };
+  if (!(await originOk())) return { error: UNAVAILABLE };
+  const projectId = cfg.projectId;
+
+  // N9 again: the action is callable directly, so the page's check is not enough.
+  const gate = await setPasswordGate();
+  if (!gate.ok) {
+    if (authThrottle().shouldAudit("anon", "set_password_refused")) {
+      await auditAuth(cfg, "auth.set_password_refused", null, { reason: gate.reason });
+    }
+    return { error: SETPW_REFUSED };
+  }
+
+  const pw = validateNewPassword(form.get("password"), form.get("confirm"));
+  if (!pw.ok && pw.reason === "too_short") return { error: SETPW_TOO_SHORT };
+  if (!pw.ok && pw.reason === "too_long") return { error: SETPW_TOO_LONG };
+  if (!pw.ok) return { error: SETPW_MISMATCH };
+
+  let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
+  try {
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
+  } catch {
+    return { error: UNAVAILABLE };
+  }
+
+  try {
+    const { error } = await supabase.auth.updateUser({ password: pw.value });
+    if (error && classifySignInError(error) === "unavailable") return { error: UNAVAILABLE };
+    if (error) return { error: SETPW_REJECTED }; // e.g. weak_password, same_password
+  } catch {
+    return { error: UNAVAILABLE };
+  }
+
+  // The marker is single-use: delete it now that the password is set.
+  const markerName = markerCookieName(cfg);
+  if (markerName) jar.set(markerName, "", hardenCookieOptions({ maxAge: 0 }, cfg.maxAgeSeconds));
+
+  // End every OTHER session of this user (ADR §3: "after a reset, other
+  // sessions are revoked"). Strictly classified; not fatal, but audited.
+  const othersRevoked = await revokeOtherSessions(supabase);
+  await auditAuth(
+    cfg,
+    gate.type === "invite" ? "auth.invite_password_set" : "auth.password_reset_completed",
+    gate.userId,
+    { reason: othersRevoked ? "others_revoked" : "others_revoke_failed" }
+  );
+
+  let member = false;
+  try {
+    member = (
+      await checkMembershipAndEnsureProfile(
+        authPool(),
+        { projectId, userId: gate.userId },
+        { ensureProfile: true }
+      )
+    ).member;
+  } catch {
+    await denyAndRevoke(cfg, supabase, jar, gate.userId, "membership_check_error");
+    return { error: UNAVAILABLE };
+  }
+  if (!member) {
+    await denyAndRevoke(cfg, supabase, jar, gate.userId, "not_a_member");
+    return { error: SETPW_NO_ACCESS, done: "no_access" };
+  }
+  redirect("/");
 }

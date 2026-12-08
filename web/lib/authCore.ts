@@ -12,11 +12,13 @@ import {
   isSessionExpired,
   hardenCookieOptions,
   isAuthCookieName,
+  type AccessTokenClaims,
   type AuthConfig,
   type CookieOpts,
 } from "../../src/http/dashboardAuth";
+import { markerCookieNameFor } from "../../src/http/dashboardEmailLink";
 import { AuthThrottle } from "../../src/http/authThrottle";
-import { revokeSessionStrict } from "../../src/http/dashboardRevoke";
+import { revokeErrorFrom, revokeSessionStrict } from "../../src/http/dashboardRevoke";
 import {
   buildAuthAuditRow,
   writeAuthAudit,
@@ -121,6 +123,33 @@ export async function validateSession(
   }
 }
 
+/**
+ * The validated session's user id and token claims, for the N9 gate (PR 4b).
+ * Same rule as validateSession: claims are read only from an access token
+ * that `getUser(token)` has just validated server-side. Any error → null.
+ */
+export async function readValidatedClaims(
+  supabase: SupabaseClient
+): Promise<{ userId: string; claims: AccessTokenClaims } | null> {
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData.session?.access_token;
+    if (!token) return null;
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data.user) return null;
+    const claims = decodeJwtPayloadUnverified(token);
+    if (!claims || claims.sub !== data.user.id) return null;
+    return { userId: data.user.id, claims };
+  } catch {
+    return null;
+  }
+}
+
+/** The set-password marker cookie name for this app, or null when unconfigured. */
+export function markerCookieName(cfg: AuthConfig): string | null {
+  return cfg.cookieName ? markerCookieNameFor(cfg.cookieName) : null;
+}
+
 export async function auditAuth(
   cfg: AuthConfig,
   action: AuthAuditAction,
@@ -161,6 +190,30 @@ export function clearAuthCookies(cfg: AuthConfig, jar: CookieAdapter): void {
  * error instead of treating some as success. The cookies are then cleared
  * locally through the jar, whatever the server said.
  */
+/**
+ * Revoke every OTHER session of the signed-in user (scope `others`), after a
+ * password is set or reset. Same strict reading as revokeSession; the
+ * current session and its cookies are untouched.
+ */
+export async function revokeOtherSessions(supabase: SupabaseClient): Promise<boolean> {
+  return revokeSessionStrict(
+    {
+      getAccessToken: async () => {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.access_token ?? null;
+      },
+      revoke: async (token) => {
+        const { error } = await supabase.auth.admin.signOut(token, "others");
+        // For `others`, "session not found" would describe THIS session, not
+        // the ones being revoked, so only a clean answer counts here.
+        return { error: error ? { status: error.status, code: "others_failed" } : null };
+      },
+      clearLocal: () => undefined,
+    },
+    1
+  );
+}
+
 export async function revokeSession(
   supabase: SupabaseClient,
   cfg: AuthConfig,
@@ -173,7 +226,7 @@ export async function revokeSession(
     },
     revoke: async (token) => {
       const { error } = await supabase.auth.admin.signOut(token, "local");
-      return { error: error ? { status: error.status, code: error.code } : null };
+      return { error: revokeErrorFrom(error) };
     },
     clearLocal: () => clearAuthCookies(cfg, jar),
   });

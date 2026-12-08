@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   isConfirmedRevocation,
+  revokeErrorFrom,
   revokeSessionStrict,
   type RevokeClient,
   type RevokeError,
@@ -58,8 +59,15 @@ describe("revokeSessionStrict", () => {
     expect(f.revoke).toHaveBeenCalledTimes(2);
   });
 
-  it("session_not_found counts as revoked (an earlier request already did it)", async () => {
-    const f = fake("tok", [{ status: 403, code: "session_not_found" }]);
+  it("an already-missing session counts as revoked (an earlier request already did it)", async () => {
+    // Realistic shape: auth-js reports it as AuthSessionMissingError (status
+    // 400, no `code`); the adapter maps it through revokeErrorFrom.
+    const missing = revokeErrorFrom({
+      name: "AuthSessionMissingError",
+      message: "Auth session missing!",
+      status: 400,
+    });
+    const f = fake("tok", [missing]);
     expect(await revokeSessionStrict(f.client)).toBe(true);
   });
 
@@ -90,5 +98,31 @@ describe("revokeSessionStrict", () => {
       throw new Error("read-only cookies");
     });
     expect(await revokeSessionStrict(badClear.client)).toBe(true);
+  });
+});
+
+describe("revokeErrorFrom (Fable fast-follow (a), PR 4b)", () => {
+  it("maps AuthSessionMissingError to session_not_found (confirmed)", () => {
+    const e = revokeErrorFrom({ name: "AuthSessionMissingError", status: 400 });
+    expect(e).toEqual({ status: 400, code: "session_not_found" });
+    expect(isConfirmedRevocation(e)).toBe(true);
+  });
+  it("keeps GoTrue's own status and code for an AuthApiError", () => {
+    const e = revokeErrorFrom({ name: "AuthApiError", status: 403, code: "bad_jwt" });
+    expect(e).toEqual({ status: 403, code: "bad_jwt" });
+    expect(isConfirmedRevocation(e)).toBe(false);
+    expect(
+      isConfirmedRevocation(
+        revokeErrorFrom({ name: "AuthApiError", status: 404, code: "user_not_found" })
+      )
+    ).toBe(true);
+  });
+  it("no error is null; a non-object is unconfirmed", () => {
+    expect(revokeErrorFrom(null)).toBeNull();
+    expect(revokeErrorFrom(undefined)).toBeNull();
+    expect(isConfirmedRevocation(revokeErrorFrom("boom"))).toBe(false);
+    expect(
+      isConfirmedRevocation(revokeErrorFrom({ name: "AuthRetryableFetchError", status: 0 }))
+    ).toBe(false);
   });
 });

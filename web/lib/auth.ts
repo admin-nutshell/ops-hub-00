@@ -3,10 +3,13 @@ import { cache } from "react";
 import { cookies } from "next/headers";
 import { authPagesAvailable } from "../../src/http/dashboardAuth";
 import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembership";
+import { checkSetPasswordGate } from "../../src/http/dashboardEmailLink";
 import {
   authPool,
   createAuthClient,
   getAuthConfig,
+  markerCookieName,
+  readValidatedClaims,
   validateSession,
   type CookieAdapter,
 } from "./authCore";
@@ -68,3 +71,31 @@ export const requireMember = cache(async (): Promise<GateResult> => {
     return { kind: "unavailable" };
   }
 });
+
+/** The N9 gate, shared by the set-password page and its action. */
+export async function setPasswordGate(): Promise<
+  | { ok: true; type: "invite" | "recovery"; userId: string }
+  | { ok: false; reason: string }
+> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg)) return { ok: false, reason: "unavailable" };
+  const markerName = markerCookieName(cfg);
+  if (!markerName) return { ok: false, reason: "unavailable" };
+  let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
+  try {
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+  const v = await readValidatedClaims(supabase);
+  const marker = jar.getAll().find((c) => c.name === markerName)?.value ?? null;
+  const gate = checkSetPasswordGate({
+    claims: v?.claims ?? null,
+    marker,
+    nowSeconds: Math.floor(Date.now() / 1000),
+  });
+  if (!gate.ok || !v) return { ok: false, reason: gate.ok ? "no_session" : gate.reason };
+  return { ok: true, type: gate.type, userId: v.userId };
+}
