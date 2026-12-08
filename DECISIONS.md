@@ -10042,4 +10042,8 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   N6/N7 + runbook N4 and Supabase settings wording; 4b-ii-b = §8 live RLS dispatch-only
   workflow + time-box evidence query. Supabase time-box is never shortened (staging shares the
   prod auth project); only the app-side max age may be. → ADR-0011 PR 4b-ii notes
+2026-12-08 [Tech Lead] ADR-0011 PR 4b-ii-b: §8 live RLS tests as a dispatch-only, read-only
+  workflow (SQLSTATE-asserted denials, verbatim Appendix (a)/(b), Data API must deny; INCONCLUSIVE
+  until the QA account exists). Idle-session proof is a counts-only auth.sessions query, not a
+  stored refresh token (public repo). → ADR-0011 PR 4b-ii notes
 ```

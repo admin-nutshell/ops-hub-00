@@ -106,3 +106,14 @@ In the Supabase dashboard (project `yocoljutbiizdbfraapx`) → Authentication:
 - Redirect URLs and email templates as in ADR-0011 §3 and §5.
 
 Record each monthly run as a dated evidence file under `docs/security/compliance/`.
+
+---
+
+## 4. Live checks (founder-run; nothing here changes data)
+
+**Time-box evidence (monthly, and once 8+ days after the time-box was switched on).** In the Supabase SQL Editor, run `supabase/ops/0011_session_timebox_evidence.sql` (one SELECT, counts only). Pass: `total_sessions` > 0 and `older_than_8_days` = 0. The file explains why this is used instead of holding a real refresh token for 7 days. Never shorten the Supabase time-box to test it: staging and production share one auth project.
+
+**RLS and Data API tests (before the first invite, then monthly).** GitHub → Actions → "Dashboard auth live RLS tests" → Run workflow (dispatch-only, read-only, no inputs).
+- Until the QA account exists, the result is **INCONCLUSIVE**. The negative controls run (GUC unset or random user sees nothing; seven write probes refused with SQLSTATE 42501; Appendix (a)/(b) empty; the anonymous Data API denied on every public table), but the positive controls are skipped.
+- After creating the QA account (staging-only membership, ADR §6 step 5), set two repository secrets yourself with `gh secret set DASHBOARD_QA_EMAIL` and `gh secret set DASHBOARD_QA_PASSWORD` (each prompts for the value; never paste them in chat or a workflow input), then re-run. Pass = **RESULT: PASS**.
+- The log is public: it shows only PASS/FAIL/SKIP lines, counts, HTTP codes and table names.
