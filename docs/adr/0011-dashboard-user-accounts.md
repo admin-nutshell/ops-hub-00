@@ -185,7 +185,7 @@ URL config:
   2. **Today:** run the Appendix as a **baseline**. It is read-only, and it answers a question that exists independently of this ADR: is any FreeScout customer-message table reachable with the public key? **If any (d) column shows true, treat it as a PIPEDA incident and stop.**
   3. PR 2 applied; Appendix re-run (expected results below).
   4. PR 3, then PR 4, then deploy staging with `off`.
-  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, and the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified. The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
+  5. Founder invite (Site URL = staging). Before it: Supabase **Time-box user sessions = 7 days (168 h)** is set, all of PR 4b is merged, the Traefik access-log step in `docs/runbooks/dashboard-auth.md` is done and verified, and the `DASHBOARD_TRUST_XFF=rightmost` proof (PR 4 notes, precondition 1) has been run and its result recorded (if it fails, `DASHBOARD_TRUST_XFF` stays unset and the throttle stays on the shared buckets). The founder also creates the QA account(s) and the staging-only membership row now, while the Site URL is still staging, before step 8.
   6. Staging set to `enforce`.
   7. PR 5 and PR 6 merged and deployed to staging.
   8. QA e2e and founder checks, including the reset email and profile.
@@ -553,3 +553,58 @@ Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request car
 - **F7** `rejected` sign-in errors are logged as status and code too.
 - **F8** Revoking the other sessions gets two attempts and, on failure, its own `auth.session_revoke_failed` row (`scope: others`).
 - Fast-follow (d) is not pinned by a static test.
+
+### PR 4b-ii notes (2026-12-08)
+
+**Merge-order fix found first.** PR #607 was merged at `379ab3d`: GitHub had not yet attached the follow-up commit `9c17c72` (Fable's 4b-i conditions F1–F8) when it was merged, so `main` lacked them. PR #608 restores that commit unchanged; this PR is stacked on it.
+
+**4b-ii is split in two** (separate review surfaces): **4b-ii-a (this one)** is auth logic and runbook wording; **4b-ii-b (next)** is the §8 live RLS dispatch-only workflow and the idle-session (time-box) evidence check.
+
+**F9: the flows are now plain functions over injected dependencies** (`src/http/dashboardEmailLinkFlow.ts`: `runConfirmEmailLink`, `runSetPassword`). `web/lib/authActions.ts` only wires the real Supabase client, cookie jar, throttle, audit writer and membership check, and maps results to messages; `redirect()` stays in the action. Behaviour is unit-tested with fakes (`dashboardEmailLinkFlow.test.ts`), including ordering, concurrency and the lost-response case; static tests pin the wiring and that the flow has no I/O of its own.
+
+**F3: one password set per email-link session.** `ConsumedSessions` (in memory, single replica, entries live the 15-minute window plus 120 s, size-capped) is checked by the N9 gate on the page and in the action (`consumed` reason). The action claims the session id **synchronously** before calling `updateUser`, so a second concurrent POST is refused; the claim is released when the attempt failed (weak password, Supabase unavailable, other refusals) and consumed once the password is known to be set. A release is not proof that nothing changed: see "Lost-response limit" below. Entries exist only for sessions that already passed N9, so an outsider cannot fill the map.
+
+**Throttle (N1/N2).** The confirm POST has its own keyspace (`link|<ipKey>`) that counts **every** admitted attempt, so it bounds `verifyOtp` calls upstream; sign-in and link confirmation can no longer starve each other. The shared-bucket cap applies in every keyspace (`link|shared` gets the shared cap, 50 per 15 minutes) and pruning never drops a shared bucket. Audits use a separate dedupe kind (`link_throttled`).
+
+**Other fixes from Fable's delta review of `9c17c72`.**
+- **N3:** if `verifyOtp` throws, the auth cookies are cleared locally, best effort, in their own try/catch.
+- **N5:** the set-password log line reads "credential update failed: status … code …".
+- **N6:** `same_password` inside a gated session (for example our first request succeeded but its response was lost) follows the success path: the session is consumed, other sessions revoked, and the event audited with `mode: password_unchanged`.
+- **N7:** the `update_refused` audit is written once per window per user (`set_password_update_refused`).
+- **N2/N4:** runbook §1 (two keyspaces; corrected file name `src/http/authThrottle.ts`) and §2 (grep both the file and `docker logs`; single-quoted URLs; option 2 is server-wide; the common log format writes `Referer`; positive control via `tail -n 3`; Coolify may regenerate router labels).
+
+**Supabase settings (runbook §3; founder-reported through the coordinator, not repo-verified):** time-box 7 days and minimum password length 14 set 2026-12-08; Secure password change ON. Still to decide on staging: magic link / email OTP OFF only after invite and reset both pass (back ON if either breaks); Supabase's "Require current password" OFF until tested (distinct from the app's own PR 5 rule); leaked-password protection ON if offered; Email OTP length at the maximum; invite-link validity equals the Email OTP expiration (3600 s), to confirm on staging.
+
+**Time-box mechanism, from source (`supabase/auth`).** The time-box is not stored per session: GoTrue compares `session.created_at + timebox` with the current time when the session is used (`internal/models/sessions.go`, `SessionPastTimebox`), and a cleanup job deletes sessions more than 24 h past it (`internal/models/cleanup.go`). So no session should exist more than 8 days after creation once the setting is on; 4b-ii-b turns that into a founder-run, counts-only evidence query. The staging app-side max age (`DASHBOARD_SESSION_MAX_AGE_HOURS`) may be shortened for testing; the Supabase time-box is **never** shortened, since staging shares the production auth project.
+
+**4b-ii-b (live checks).**
+- `.github/workflows/dashboard-auth-live-rls-tests.yml`: dispatch-only, `contents: read`, no inputs. It runs as the staging dashboard's `ops_hub_app` login (it checks the login is a member of `ops_hub_app` with no superuser, BYPASSRLS or CREATEROLE attribute). Steps:
+  - `supabase/ops/0011_dashboard_rls_live_tests.sql` in one rolled-back transaction: GUC unset and random-user negative controls; seven write probes (RLS `WITH CHECK`, column privileges, no DELETE, `dashboard_members` read-only) each asserted by SQLSTATE **42501** (a foreign-key error would be a failure); QA-account positive controls (T7) when configured.
+  - Appendix (a) and (b), extracted verbatim from this ADR at run time: they cover writes for anon/authenticated through `has_table_privilege`.
+  - The Data API with the publishable key alone and with a claimless `authenticated` QA JWT: every public table and view must be **denied by PostgREST itself**: code 42501 (anon: 401 or 403; the QA JWT: 403 only, since a 401 there means the JWT was rejected and the role never tested), or 404 with PGRST205 (not exposed); at least one 42501 must be seen. A `200`, or any answer without a PostgREST error code (a wrong URL, a gateway page), is a failure. The login check uses `pg_has_role(..., 'USAGE')`, so a NOINHERIT login cannot pass.
+  - Without the QA account the run reports **INCONCLUSIVE**, not pass: negative controls on an empty table prove little. With the QA account but no QA profile row yet, T7 prints `INCONCLUSIVE T7` and the verdict is INCONCLUSIVE too, never PASS. The QA session is signed out at the end, always.
+  - Public-log hygiene: masked DSN, key, URL, token and user id, and the DB password masked on its own (raw and URL-decoded); only fixed PASS/FAIL/SKIP/INCONCLUSIVE lines, counts and HTTP codes, **never table or object names** (on a FAIL the founder identifies the objects privately by running the Appendix query in the SQL Editor); every psql call discards stderr or passes it through a fixed-message filter; the GUC filter prints only PASS/SKIP/INCONCLUSIVE notices and `FAIL <test id>` (the SQL raises `rlstest_fail <ID> : <text>`, and only the ID reaches the log); the Appendix and table-listing queries run inside `begin read only` ... `rollback`; the QA sign-out must answer 200/204 or the run fails; `actions/checkout` is SHA-pinned like the rest of the repo.
+- **Idle-session (time-box) evidence:** `supabase/ops/0011_session_timebox_evidence.sql`, a founder-run counts-only SELECT over `auth.sessions` (pass: sessions exist and none is older than 8 days once the time-box has been on that long). A direct "refresh is refused after 7 days" test would need a live refresh token stored outside Supabase for a week, which a public repo cannot do safely; the GoTrue source (above) shows the refusal and the cleanup that this query observes.
+
+**Landing on `main` (2026-12-08).** #609 (4b-ii-a) and #610 (4b-ii-b) were merged into their stacked side branches, not `main`. One new PR off `main` carries both (tree-identical to their combined head `2384943`) plus Fable's review fixes below.
+
+**Fable's review fixes in that PR.**
+- **B1:** the DB password is parsed out of the DSN and masked on its own, raw and URL-decoded (the run refuses a DSN it cannot parse); the role check, Appendix and table-listing psql calls discard stderr (the GUC file already goes through the fixed-message filter).
+- **B2:** T7 with no QA profile row prints `INCONCLUSIVE T7`, which the Verdict step greps for; it is never PASS.
+- **B3 (decided):** on a FAIL the log prints counts only, never table or object names; the founder identifies objects privately by running Appendix (a)/(b) in the SQL Editor (runbook §4).
+- **B4:** the login must also have `rolbypassrls = false` and `rolcreaterole = false`.
+- **B5:** the authenticated Data API leg accepts only 403/42501 or 404/PGRST205.
+- **B6:** the Appendix and table-listing psql calls run inside `-c "begin read only" -c "<query>" -c "rollback"` with `ON_ERROR_STOP` (not the probe file, whose write probes must reach the policies). First done with `PGOPTIONS=-c default_transaction_read_only=on`, then switched (coordinator decision): the login goes through the Supabase pooler, which may not pass startup options through, and with stderr discarded that failure would be undiagnosable. `begin read only` is an ordinary statement, so it works through any pooler mode.
+- **B7:** `actions/checkout` is SHA-pinned.
+- **#609 finding 1:** `ConsumedSessions` entries live `SET_PASSWORD_WINDOW_SECONDS + 120` s (`CONSUMED_SESSION_TTL_SECONDS`): the gate accepts an `otp` timestamp up to 60 s ahead (clock skew), so the record must outlive `now + 60 s + window`.
+- **#609 finding 4:** the release comment said "nothing changed", which is false on `unavailable`; it now says the attempt failed, and the stale "consumed-session record is planned" header is corrected.
+
+**CodeRabbit fixes in the same PR.**
+- **(a)** The GUC output filter no longer copies `rlstest_fail` text (which named tables) into the public log: every failure has a fixed ID (`T1a`, `P3-sqlstate-23503`, `T7a-n=2`, ...) and only `FAIL <ID>` is printed; notices are printed only when they start with PASS, SKIP or INCONCLUSIVE. A write probe that is not refused is now reported as `P<n>-not-refused` (before, its own exception was caught and re-raised as "got P0001").
+- **(b)** The QA sign-out step fails the run unless the logout answers 200 or 204.
+- **(c)** `DECISIONS.md` no longer calls the workflow "read-only": the probe transaction writes (refused probes, T7's no-op UPDATE) and is always rolled back; only the Appendix and table-listing queries are read-only.
+- **(d)** Runbook §2 Step C again has a positive control for a proxy that logs to the container output (no access-log file path).
+- **(e)** The wiring test slices exactly one function per action, so `setPassword`'s throttle cannot satisfy the `confirmEmailLink` assertion.
+- **(f)** If writing the marker fails after `verifyOtp` created a session, the flow revokes that session, audits `auth.email_link_failed` (`marker_write_failed`, plus `auth.session_revoke_failed` if not confirmed) and returns `unavailable`. The production adapter re-reads the jar after writing and throws if the marker did not land, since the cookie jar otherwise swallows write errors.
+
+**Lost-response limit (#609 finding 2, accepted).** A release does not prove nothing changed. If `updateUser` succeeds but its response is lost, the action sees `unavailable`, releases the claim, and the same session may set a password again within its window: the same password is recognised (`same_password`, N6) and consumes the session; a different password is set and is the one that counts. Both are the same mailbox holder in the same 15 minutes. Consuming on `unavailable` instead was rejected: it would strand a user with a used link after an ordinary outage. Runbook §5 explains this for support.

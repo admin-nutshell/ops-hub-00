@@ -276,6 +276,7 @@ describe("PR 4b: email links and set-password (N9)", () => {
   const actions = () => read(join(WEB, "lib", "authActions.ts"));
   const confirmPage = () => read(join(APP, "(auth)", "auth", "confirm", "page.tsx"));
   const setPwPage = () => read(join(APP, "(auth)", "auth", "set-password", "page.tsx"));
+  const flow = () => read(join(process.cwd(), "src", "http", "dashboardEmailLinkFlow.ts"));
 
   it("GET /auth/confirm never consumes the token (no verifyOtp, no action call)", () => {
     // Code only: the page's own comments name the action to explain the flow.
@@ -292,11 +293,15 @@ describe("PR 4b: email links and set-password (N9)", () => {
 
   it("verifyOtp is only ever called with a validated invite/recovery input", () => {
     const src = actions();
+    // The action passes verifyOtp to the flow as a dependency; nothing else calls it.
     expect([...src.matchAll(/verifyOtp\(/g)]).toHaveLength(1);
     const body = src.slice(src.indexOf("export async function confirmEmailLink("));
     expect(body.indexOf("parseEmailLinkInput(")).toBeLessThan(body.indexOf("verifyOtp("));
     expect(body.indexOf("await originOk()")).toBeLessThan(body.indexOf("verifyOtp("));
-    expect(body).toContain('redirect("/auth/set-password");');
+    expect(body.indexOf("parseEmailLinkInput(")).toBeLessThan(body.indexOf("runConfirmEmailLink("));
+    expect(body).toContain('if (result.kind === "redirect") redirect(result.to);');
+    // The flow reaches Supabase only through the injected dependency.
+    expect(flow()).not.toMatch(/supabase\./);
   });
 
   it("the N9 gate runs on the page AND in the action, before updateUser", () => {
@@ -311,12 +316,12 @@ describe("PR 4b: email links and set-password (N9)", () => {
   it("after the password is set, membership is checked and the profile ensured", () => {
     const body = actions().slice(actions().indexOf("export async function setPassword("));
     expect(body).toMatch(
-      /checkMembershipAndEnsureProfile\([^;]*\{ projectId, userId: gate\.userId \},\s*\{ ensureProfile: true \}/
+      /checkMembershipAndEnsureProfile\([^;]*\{ projectId, userId \},\s*\{ ensureProfile: true \}/
     );
-    expect(body.indexOf("updateUser(")).toBeLessThan(
-      body.indexOf("checkMembershipAndEnsureProfile(")
-    );
-    expect(body).toContain('await denyAndRevoke(cfg, supabase, jar, gate.userId, "not_a_member");');
+    expect(body.indexOf("await setPasswordGate()")).toBeLessThan(body.indexOf("runSetPassword("));
+    expect(body).toContain("consumed: consumedSessions(),");
+    // The ordering itself (update, consume, revoke others, audit, membership)
+    // is asserted behaviourally in dashboardEmailLinkFlow.test.ts.
   });
 
   it("the N9 gate itself lives in server-only code, not in a callable Server Action", () => {
@@ -340,50 +345,45 @@ describe("PR 4b: email links and set-password (N9)", () => {
     expect(core).toContain("return { error: revokeErrorFrom(error) };");
   });
 
-  it("the confirm POST is IP-throttled and always settles (F4)", () => {
-    const body = actions().slice(actions().indexOf("export async function confirmEmailLink("));
-    expect(body.indexOf("throttle.reserveIp(ipKey)")).toBeLessThan(
-      body.indexOf("verifyEmailLink(")
-    );
-    expect(body).toMatch(/\} finally \{[^}]*throttle\.settleIp\(ipKey, ipOutcome\);/);
-  });
-
-  it("a session verifyOtp created but our check refused is revoked and audited (F2)", () => {
+  it("the flows' wiring: real revoke, cookie and throttle functions are passed in", () => {
     const src = actions();
-    const body = src.slice(src.indexOf("async function verifyEmailLink("));
-    expect(body).toContain("created = !error && !!data.session;");
-    expect(body).toContain("decideEmailLinkOutcome({");
-    const failed = body.slice(body.indexOf('outcome.kind === "session_check_failed"'));
-    expect(failed.indexOf("await revokeSession(supabase, cfg, jar)")).toBeGreaterThan(0);
-    expect(failed).toContain(
-      'auditAuth(cfg, "auth.email_link_failed", userId, { reason: "session_check_failed" })'
+    // Each slice is exactly one function: from its export to the next export
+    // (CodeRabbit #611 e: the confirm slice used to run on into setPassword).
+    const fnSlice = (name: string) => {
+      const start = src.indexOf(`export async function ${name}(`);
+      expect(start, name).toBeGreaterThan(-1);
+      const next = src.indexOf("\nexport ", start + 1);
+      return src.slice(start, next === -1 ? undefined : next);
+    };
+    const confirm = fnSlice("confirmEmailLink");
+    expect(confirm).not.toContain("export async function setPassword(");
+    expect(confirm).toContain("revokeSession: () => revokeSession(supabase, cfg, jar),");
+    expect(confirm).toContain("clearAuthCookies: () => clearAuthCookies(cfg, jar),");
+    expect(confirm).toContain("throttle: authThrottle(),");
+    expect(confirm).toMatch(
+      /setMarker: \(value\) => \{\s*jar\.set\(\s*markerName,\s*value,\s*hardenCookieOptions\(\{ maxAge: SET_PASSWORD_WINDOW_SECONDS \}/
     );
-    expect(failed).toContain('auditAuth(cfg, "auth.session_revoke_failed", userId');
-    // The marker is set only after every failure branch has returned.
-    expect(body.indexOf("jar.set(\n    markerName")).toBeGreaterThan(
-      body.indexOf('outcome.kind === "session_check_failed"')
+    // A marker that did not land throws, so the flow revokes the new session.
+    expect(confirm).toContain(
+      "if (!jar.getAll().some((c) => c.name === markerName && c.value === value)) {"
     );
+    expect(confirm).toContain('throw new Error("marker not written");');
+    const setpw = fnSlice("setPassword");
+    expect(setpw).toContain("revokeOtherSessions: () => revokeOtherSessions(supabase),");
+    expect(setpw).toContain("revokeSession: () => revokeSession(supabase, cfg, jar),");
   });
 
-  it("set-password refusals are audited under the user id when known (F5)", () => {
-    const body = actions().slice(actions().indexOf("export async function setPassword("));
-    expect(body).toContain(
-      'auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: gate.reason })'
-    );
-    expect(body).toContain("classifyPasswordUpdateError(updateError)");
-    expect(body).toContain(
-      'auditAuth(cfg, "auth.set_password_refused", gate.userId, { reason: "update_refused" })'
-    );
+  it("the flow module has no I/O of its own (everything is injected)", () => {
+    const src = flow();
+    expect(src).not.toMatch(/from "(next|react|pg|@supabase)/);
+    expect(src).not.toMatch(/console\.|process\.env|fetch\(/);
   });
 
-  it("revoking the other sessions gets two attempts and its own failure row (F8)", () => {
+  it("revoking the other sessions gets two attempts (F8)", () => {
     const core = read(join(WEB, "lib", "authCore.ts"));
     const fn = core.slice(core.indexOf("export async function revokeOtherSessions("));
     expect(fn.slice(0, fn.indexOf("export async function revokeSession("))).toMatch(
       /clearLocal: \(\) => undefined,\s*\},\s*2\s*\);/
-    );
-    expect(actions()).toContain(
-      'auditAuth(cfg, "auth.session_revoke_failed", gate.userId, { scope: "others" })'
     );
   });
 
@@ -427,6 +427,13 @@ describe("server-side only (ADR §1)", () => {
         .filter((l) => /console\.(log|info|warn|error|debug)/.test(l))) {
         expect(line, f).not.toMatch(/email|password|token|cookie|\$\{/i);
       }
+    }
+    // PR 4b-ii (F9): the flow module logs through its injected `log`.
+    const flowSrc = read(join(process.cwd(), "src", "http", "dashboardEmailLinkFlow.ts"));
+    const flowLogs = flowSrc.split("\n").filter((l) => /\.log\(/.test(l));
+    expect(flowLogs.length).toBeGreaterThanOrEqual(2);
+    for (const line of flowLogs) {
+      expect(line, "dashboardEmailLinkFlow.ts").not.toMatch(/email|password|token|cookie|\$\{/i);
     }
     const actions = read(join(WEB, "lib", "authActions.ts"));
     // Every error returned to the browser is one of the fixed generic messages.

@@ -21,9 +21,11 @@
  * a sibling domain cannot plant a `__Host-` cookie. It is NOT proof against
  * the session's own holder: they can read their `session_id` and set the
  * cookie themselves, and deleting it after use does not stop them setting it
- * again. The gate's real strength today is therefore `amr` = `otp` only plus
- * the 15-minute window, i.e. someone who has just proved control of the
- * mailbox (Fable F3). A server-side consumed-session record is planned (4b-ii).
+ * again. The marker's own strength is therefore `amr` = `otp` only plus the
+ * 15-minute window, i.e. someone who has just proved control of the mailbox
+ * (Fable F3). On top of that, `ConsumedSessions` (4b-ii, below) refuses a
+ * second set-password from the same session, within one replica and with the
+ * lost-response limit documented on `ConsumedSessions`.
  */
 
 import { classifySignInError, parseAmr, type AccessTokenClaims } from "./dashboardAuth";
@@ -33,6 +35,12 @@ export type EmailLinkType = (typeof EMAIL_LINK_TYPES)[number];
 
 /** How long after `verifyOtp` the set-password page stays usable. */
 export const SET_PASSWORD_WINDOW_SECONDS = 15 * 60;
+
+/**
+ * How long a consumed-session record lives: the window plus 120 s, so it
+ * outlives the gate's +60 s clock-skew allowance (Fable #609 finding 1).
+ */
+export const CONSUMED_SESSION_TTL_SECONDS = SET_PASSWORD_WINDOW_SECONDS + 120;
 
 /** Supabase minimum length (ADR §3 "Password policy"), and the bcrypt byte cap. */
 export const NEW_PASSWORD_MIN_CHARS = 14;
@@ -81,7 +89,7 @@ export type SetPasswordGate =
   | { ok: true; type: EmailLinkType; sessionId: string }
   | {
       ok: false;
-      reason: "no_session" | "no_marker" | "marker_mismatch" | "not_otp" | "stale";
+      reason: "no_session" | "no_marker" | "marker_mismatch" | "not_otp" | "stale" | "consumed";
     };
 
 /**
@@ -98,6 +106,8 @@ export function checkSetPasswordGate(input: {
   marker: string | null | undefined;
   nowSeconds: number;
   windowSeconds?: number;
+  /** F3: true when this session id has already set (or is setting) a password. */
+  isConsumed?: (sessionId: string) => boolean;
 }): SetPasswordGate {
   const window = input.windowSeconds ?? SET_PASSWORD_WINDOW_SECONDS;
   const sessionId = input.claims?.session_id;
@@ -116,7 +126,101 @@ export function checkSetPasswordGate(input: {
   if (newest < input.nowSeconds - window || newest > input.nowSeconds + 60) {
     return { ok: false, reason: "stale" };
   }
+  if (input.isConsumed?.(marker.sessionId)) return { ok: false, reason: "consumed" };
   return { ok: true, type: marker.type, sessionId: marker.sessionId };
+}
+
+/**
+ * F3 (Fable, 4b-i review): one email-link session may set a password ONCE.
+ * In memory, so single replica only (the same accepted limit as the throttle,
+ * ADR "Consequences"); the map is size-capped.
+ *
+ * TTL (Fable #609 finding 1): an entry must outlive the gate's own window for
+ * that session. The gate accepts an `otp` timestamp up to 60 s in the future
+ * (clock skew), so the session can pass N9 until `now + 60 s + window`; an
+ * entry that expired at `now + window` could let the same session set a
+ * password a second time in that tail. The default TTL is therefore the
+ * window plus 120 s (the 60 s skew, with the same again as margin).
+ *
+ * `claim` is synchronous, so two concurrent set-password POSTs for the same
+ * session cannot both pass between the gate and `updateUser`: the second
+ * claim fails. A claim is `consume`d once the password is known to be set,
+ * and `release`d when the attempt failed, so the same session may retry.
+ *
+ * Lost-response limit (Fable #609 finding 2, also in the runbook and ADR): a
+ * release does NOT prove nothing changed. If `updateUser` succeeded but its
+ * response was lost (a timeout, a dropped connection), we see "unavailable",
+ * release the claim, and the session may set a password again within its
+ * window. A retry with the same password is recognised (`same_password`) and
+ * consumes the session; a retry with a DIFFERENT password succeeds and is the
+ * one that sticks. Both are the same mailbox holder within the same 15-minute
+ * window, so this is accepted; the alternative (consume on "unavailable")
+ * would lock a user out of a retry after an ordinary outage.
+ */
+export class ConsumedSessions {
+  private readonly entries = new Map<string, { consumed: boolean; expiresAt: number }>();
+
+  constructor(
+    private readonly ttlMs: number = CONSUMED_SESSION_TTL_SECONDS * 1000,
+    private readonly maxEntries: number = 10_000,
+    private readonly now: () => number = Date.now
+  ) {}
+
+  /** Claimed or consumed, and not expired. */
+  has(sessionId: string): boolean {
+    const e = this.entries.get(sessionId.toLowerCase());
+    if (!e) return false;
+    if (e.expiresAt <= this.now()) {
+      this.entries.delete(sessionId.toLowerCase());
+      return false;
+    }
+    return true;
+  }
+
+  /** Take the session for one set-password attempt; false if already taken. */
+  claim(sessionId: string): boolean {
+    if (this.has(sessionId)) return false;
+    this.prune();
+    this.entries.set(sessionId.toLowerCase(), {
+      consumed: false,
+      expiresAt: this.now() + this.ttlMs,
+    });
+    return true;
+  }
+
+  /**
+   * The attempt failed: let the same session try again. Never un-consumes.
+   * Not proof that nothing changed (see the lost-response limit above).
+   */
+  release(sessionId: string): void {
+    const k = sessionId.toLowerCase();
+    if (this.entries.get(k)?.consumed === false) this.entries.delete(k);
+  }
+
+  /** The password was set: this session may not set it again. */
+  consume(sessionId: string): void {
+    this.entries.set(sessionId.toLowerCase(), {
+      consumed: true,
+      expiresAt: this.now() + this.ttlMs,
+    });
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+
+  private prune(): void {
+    const t = this.now();
+    for (const [k, v] of this.entries) if (v.expiresAt <= t) this.entries.delete(k);
+    // Still full: drop the oldest. Entries are created only by sessions that
+    // passed N9 (a fresh email-link session), so an outsider cannot fill the
+    // map; if it ever fills, a dropped session is limited only by the
+    // N9 gate's 15-minute window again (the 4b-i behaviour).
+    for (const k of this.entries.keys()) {
+      if (this.entries.size < this.maxEntries) break;
+      this.entries.delete(k);
+    }
+  }
 }
 
 /** New-password shape check. Messages are fixed; the input is never echoed. */

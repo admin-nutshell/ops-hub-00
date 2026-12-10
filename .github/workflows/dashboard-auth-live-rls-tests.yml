@@ -1,0 +1,304 @@
+name: Dashboard auth live RLS tests (ADR-0011 §8, dispatch-only)
+
+# ADR-0011 §8 "RLS integration", PR 4b-ii-b. READ-ONLY against the shared
+# Supabase project. Run by hand (Actions -> this workflow -> Run workflow);
+# it has no other trigger on purpose (the PR #570 lesson: a `pull_request`
+# trigger would run it on every edit of this file).
+#
+# This repo is PUBLIC: the logs are public. The workflow prints only fixed
+# PASS / SKIP / INCONCLUSIVE / FAIL lines, counts and HTTP status codes. It
+# never prints a table or object name, a DSN, a password, a key, a token, an
+# email, a user id or a row. On a FAIL it prints counts only: to identify the
+# objects, run the ADR Appendix queries yourself in the Supabase SQL Editor.
+# The DB password is masked on its own (raw and URL-decoded), and every psql
+# call either discards stderr or passes it through a fixed-message filter
+# that prints only PASS/SKIP/INCONCLUSIVE notices and "FAIL <test id>".
+# The Appendix and table-listing queries run inside `begin read only` ...
+# `rollback` (pooler-safe: no startup options). The QA sign-out must answer
+# 200 or 204, or the run fails.
+#
+# The DB login must be a member of ops_hub_app with no superuser, BYPASSRLS
+# or CREATEROLE attribute, or the run stops before any test.
+#
+# What it checks:
+#   1. GUC controls as the ops_hub_app login (supabase/ops/0011_dashboard_rls_live_tests.sql,
+#      one transaction, ROLLED BACK): unset / random user -> zero rows; seven
+#      write probes refused with SQLSTATE 42501 (an FK error would be a FAIL);
+#      positive controls with the QA account (T7) when it exists. T7 is
+#      INCONCLUSIVE (never PASS) while the QA account has no profile row yet.
+#   2. ADR Appendix (a) and (b), extracted VERBATIM from the ADR at run time:
+#      anon/authenticated hold no table, view or sequence privilege in public
+#      (outside FreeScout, judged by Appendix (d)). This is what proves
+#      "writes are denied": has_table_privilege covers insert/update/delete.
+#   3. The Data API (PostgREST) with the publishable key only (anon), and
+#      with a claimless `authenticated` JWT from the QA account: every public
+#      table and view must be DENIED by PostgREST itself (42501, or 404 with
+#      PGRST205 = not exposed), and at least one 42501 must be seen. anon may
+#      get 401 or 403 with 42501; the QA JWT must get 403/42501 or 404/PGRST205
+#      (a 401 there means the JWT was rejected, not that the role was denied).
+#      A 200, or any answer without a PostgREST code, is a FAIL.
+#
+# The QA account does not exist yet. Until the founder creates it and sets
+# the two secrets below, step 3's JWT part and T7 are SKIPPED and the run is
+# reported as INCONCLUSIVE (negative controls alone cannot prove a policy on
+# an empty table).
+#
+# Secrets (set by the founder with `gh secret set NAME`, which prompts for the
+# value; never as dispatch inputs):
+#   COOLIFY_API_TOKEN                   (existing) read the staging dashboard app's env
+#   DASHBOARD_SUPABASE_URL              (existing, PR 3)
+#   DASHBOARD_SUPABASE_PUBLISHABLE_KEY  (existing, PR 3)
+#   DASHBOARD_QA_EMAIL                  (new, optional) QA account, staging-only membership
+#   DASHBOARD_QA_PASSWORD               (new, optional)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-auth-live-rls-tests
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  # ops-hub-dashboard-staging (pinned; same UUID as provision-dashboard-auth-env.yml)
+  STAGING_DASHBOARD_UUID: "r14c3p7jzwo4wxyprd4yxyev"
+
+jobs:
+  live-rls:
+    name: Live RLS and Data API denial tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      SB_URL: ${{ secrets.DASHBOARD_SUPABASE_URL }}
+      SB_KEY: ${{ secrets.DASHBOARD_SUPABASE_PUBLISHABLE_KEY }}
+      QA_EMAIL: ${{ secrets.DASHBOARD_QA_EMAIL }}
+      QA_PASSWORD: ${{ secrets.DASHBOARD_QA_PASSWORD }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check required secrets (names only)
+        run: |
+          set -euo pipefail
+          for v in TOKEN SB_URL SB_KEY; do
+            [ -n "${!v}" ] || { echo "::error::required secret for $v is not set"; exit 1; }
+          done
+          echo "::add-mask::$SB_URL"
+          echo "::add-mask::$SB_KEY"
+          if [ -n "$QA_EMAIL" ] && [ -n "$QA_PASSWORD" ]; then
+            echo "QA_MODE=on" >> "$GITHUB_ENV"; echo "QA account secrets: set"
+          else
+            echo "QA_MODE=off" >> "$GITHUB_ENV"; echo "QA account secrets: not set (QA parts will be SKIPPED)"
+          fi
+
+      - name: Read the staging dashboard's DB login and project id from Coolify (masked)
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read the staging dashboard envs (HTTP $HTTP)"; exit 1; }
+          LOGIN=$(jq -r '[.[] | select(.key=="OPS_HUB_APP_LOGIN_URL") | .value][-1] // empty' /tmp/envs.json)
+          PID=$(jq -r '[.[] | select(.key=="POLLING_PROJECT_ID") | .value][-1] // empty' /tmp/envs.json)
+          rm -f /tmp/envs.json
+          [ -n "$LOGIN" ] || { echo "::error::OPS_HUB_APP_LOGIN_URL absent on the staging dashboard"; exit 1; }
+          [ -n "$PID" ] || { echo "::error::POLLING_PROJECT_ID absent on the staging dashboard"; exit 1; }
+          # Mask the DB password on its own, both as written in the DSN
+          # (percent-encoded) and URL-decoded: psql or libpq can echo either
+          # form in an error, and masking the whole DSN does not cover them.
+          # The DSN goes to node through the environment, never argv.
+          DBPW_RAW=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(new URL(process.env.LOGIN).password) } catch { }')
+          [ -n "$DBPW_RAW" ] || { echo "::error::OPS_HUB_APP_LOGIN_URL is not a URL-form DSN with a password (cannot mask it; refusing to run)"; exit 1; }
+          DBPW_DEC=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(decodeURIComponent(new URL(process.env.LOGIN).password)) } catch { }')
+          echo "::add-mask::$DBPW_RAW"
+          [ -z "$DBPW_DEC" ] || echo "::add-mask::$DBPW_DEC"
+          unset DBPW_RAW DBPW_DEC
+          echo "::add-mask::$LOGIN"
+          echo "::add-mask::$PID"
+          {
+            echo "OPS_HUB_APP_LOGIN_URL=$LOGIN"
+            echo "PROJECT_ID=$PID"
+          } >> "$GITHUB_ENV"
+
+      - name: Install psql
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+
+      - name: The DB login is the ops_hub_app login, not an admin role
+        run: |
+          set -euo pipefail
+          # stderr is discarded: a connection error can quote the DSN.
+          ROLE=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -c "select rolsuper::text || ',' || rolbypassrls::text || ',' || rolcreaterole::text || ',' || pg_has_role(current_user, 'ops_hub_app', 'USAGE')::text from pg_roles where rolname = current_user" 2>/dev/null) \
+            || { echo "::error::cannot query as the DB login (details withheld from the public log)"; exit 1; }
+          [ "$ROLE" = "false,false,false,true" ] || { echo "::error::the login is a superuser, bypasses RLS, can create roles, or does not inherit ops_hub_app ($ROLE)"; exit 1; }
+          echo "PASS login is a member of ops_hub_app with no superuser, BYPASSRLS or CREATEROLE"
+
+      - name: Sign in the QA account (claimless authenticated JWT; masked)
+        if: env.QA_MODE == 'on'
+        run: |
+          set -euo pipefail
+          BODY=$(jq -cn --arg e "$QA_EMAIL" --arg p "$QA_PASSWORD" '{email:$e,password:$p}')
+          HTTP=$(curl -s --max-time 30 -o /tmp/qa.json -w "%{http_code}" \
+            -H "apikey: $SB_KEY" -H "Content-Type: application/json" \
+            -X POST "$SB_URL/auth/v1/token?grant_type=password" --data-binary @- <<<"$BODY")
+          [ "$HTTP" = "200" ] || { rm -f /tmp/qa.json; echo "::error::QA sign-in failed (HTTP $HTTP)"; exit 1; }
+          AT=$(jq -r '.access_token // empty' /tmp/qa.json)
+          UID_=$(jq -r '.user.id // empty' /tmp/qa.json)
+          rm -f /tmp/qa.json
+          [ -n "$AT" ] && [ -n "$UID_" ] || { echo "::error::QA sign-in returned no token"; exit 1; }
+          echo "::add-mask::$AT"
+          echo "::add-mask::$UID_"
+          # Claimless: no app-specific claims beyond GoTrue's own (role must be authenticated).
+          ROLE=$(AT="$AT" node -e 'try { const p = process.env.AT.split(".")[1]; process.stdout.write(String(JSON.parse(Buffer.from(p, "base64url").toString()).role || "")); } catch { }')
+          [ "$ROLE" = "authenticated" ] || { echo "::error::QA token role is not authenticated"; exit 1; }
+          {
+            echo "QA_TOKEN=$AT"
+            echo "QA_USER_ID=$UID_"
+          } >> "$GITHUB_ENV"
+          echo "PASS QA account signed in (role authenticated)"
+
+      - name: GUC positive and negative controls (one transaction, rolled back)
+        run: |
+          set -euo pipefail
+          psql "$OPS_HUB_APP_LOGIN_URL" -X -q -v ON_ERROR_STOP=1 \
+            -v qa_user="${QA_USER_ID:-}" -v project="$PROJECT_ID" \
+            -f supabase/ops/0011_dashboard_rls_live_tests.sql 2>&1 \
+            | sed -n 's/^.*NOTICE:  \(\(PASS\|SKIP\|INCONCLUSIVE\) .*\)$/\1/p; s/^.*ERROR:  rlstest_fail \([A-Za-z0-9=-]*\) : .*$/FAIL \1 (details withheld; the test id is explained in supabase\/ops\/0011_dashboard_rls_live_tests.sql)/p; s/^.*\(ERROR\|FATAL\):.*$/FAIL other database error (details withheld from the public log)/p' \
+            | tee /tmp/guc.txt
+          echo "GUC tests: completed without a failure"
+          # T7 with no QA profile row yet is INCONCLUSIVE, never PASS (Verdict step).
+          if grep -q '^INCONCLUSIVE T7' /tmp/guc.txt; then
+            echo "T7_INCONCLUSIVE=1" >> "$GITHUB_ENV"
+          fi
+          rm -f /tmp/guc.txt
+
+      - name: ADR Appendix (a) and (b), verbatim from the ADR
+        run: |
+          set -euo pipefail
+          node - <<'JS' > /tmp/queries.json
+          const fs = require("fs");
+          const adr = fs.readFileSync("docs/adr/0011-dashboard-user-accounts.md", "utf8").replace(/\r\n/g, "\n");
+          const block = adr.match(/```sql\n([\s\S]*?)```/)[1];
+          const out = {};
+          for (const l of ["a", "b"]) {
+            const start = block.indexOf(`-- (${l}) `);
+            const next = block.indexOf("\n-- (", start + 1);
+            if (start < 0) throw new Error("Appendix query not found: " + l);
+            out[l] = block.slice(start, next === -1 ? undefined : next).trim().replace(/;\s*$/, "");
+          }
+          process.stdout.write(JSON.stringify(out));
+          JS
+          FAIL=0
+          for l in a b; do
+            Q=$(jq -r --arg l "$l" '.[$l]' /tmp/queries.json)
+            # Read-only transaction (B6), pooler-safe (no startup options);
+            # stderr discarded (a connection error can quote the DSN).
+            if ! ROWS=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -F ' ' -v ON_ERROR_STOP=1 \
+                -c "begin read only" -c "$Q" -c "rollback" 2>/dev/null); then
+              FAIL=1
+              echo "FAIL Appendix ($l): database error (details withheld from the public log)"
+              continue
+            fi
+            N=$(printf '%s' "$ROWS" | grep -c . || true)
+            unset ROWS
+            if [ "$N" = "0" ]; then
+              echo "PASS Appendix ($l): no rows"
+            else
+              # Counts only, never object names: this log is visible to
+              # anyone with read access to the repo. To see which objects,
+              # run Appendix ($l) yourself in the Supabase SQL Editor.
+              FAIL=1
+              echo "FAIL Appendix ($l): $N row(s) (names withheld; run Appendix ($l) in the SQL Editor to see them)"
+            fi
+          done
+          rm -f /tmp/queries.json
+          [ "$FAIL" = "0" ]
+
+      - name: Data API denies every public table and view (anon, and the QA JWT)
+        run: |
+          set -euo pipefail
+          # Read-only transaction (B6), pooler-safe (no startup options);
+          # stderr discarded (a connection error can quote the DSN).
+          psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -v ON_ERROR_STOP=1 -c "begin read only" -c \
+            "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+             where n.nspname = 'public' and c.relkind in ('r','p','v','m','f') order by 1" -c "rollback" > /tmp/tables.txt 2>/dev/null \
+            || { echo "::error::cannot list the public tables (details withheld from the public log)"; exit 1; }
+          TOTAL=$(grep -c . /tmp/tables.txt || true)
+          [ "$TOTAL" -gt 0 ] || { echo "::error::no public tables listed (positive control failed)"; exit 1; }
+          FAIL=0
+          BASE="${SB_URL%/}"
+          probe() { # $1 = label, $2 = Authorization header value (or empty), $3 = allowed "HTTP/code" outcomes
+            # A denial must come FROM PostgREST: the body's error `code` is read
+            # (never printed). 42501 = permission denied (401 for anon, 403 for
+            # an authenticated JWT); 404 + PGRST205 = not exposed. Anything
+            # else, including a 404 with no PostgREST code (a wrong URL or a
+            # gateway page), is a FAIL, so the probe cannot pass without
+            # reaching the Data API. The authenticated leg does NOT accept 401:
+            # a 401 there means the JWT itself was rejected, so the
+            # authenticated role was never actually tested.
+            # On a FAIL only counts are printed, never table names (this log
+            # is visible to anyone with read access to the repo).
+            local label="$1" auth="$2" allowed=" $3 " bad=0 t http pcode enc
+            : > /tmp/tally.txt
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              enc=$(jq -rn --arg t "$t" '$t|@uri')
+              if [ -n "$auth" ]; then
+                http=$(curl -s --max-time 20 -o /tmp/pgrst.json -w "%{http_code}"                   -H "apikey: $SB_KEY" -H "Authorization: $auth"                   "$BASE/rest/v1/$enc?select=*&limit=1" || true)
+              else
+                http=$(curl -s --max-time 20 -o /tmp/pgrst.json -w "%{http_code}"                   -H "apikey: $SB_KEY" "$BASE/rest/v1/$enc?select=*&limit=1" || true)
+              fi
+              pcode=$(jq -r 'if type == "object" then (.code // "none") else "none" end' /tmp/pgrst.json 2>/dev/null || echo "none")
+              rm -f /tmp/pgrst.json
+              case "$pcode" in *[!A-Za-z0-9_]*|"") pcode="other" ;; esac
+              echo "$http/$pcode" >> /tmp/tally.txt
+              case "$allowed" in
+                *" $http/$pcode "*) ;;
+                *) bad=$((bad+1)) ;;
+              esac
+            done < /tmp/tables.txt
+            echo "[$label] tally (HTTP/code -> tables):"
+            sort /tmp/tally.txt | uniq -c | awk '{print "  " $2 " -> " $1}'
+            DENIED42501=$(grep -cE '^40[13]/42501$' /tmp/tally.txt || true)
+            echo "[$label] $TOTAL tables, $bad not denied as expected (allowed:$allowed), $DENIED42501 denied with 42501"
+            [ "$bad" = "0" ] || { echo "FAIL [$label] $bad table(s) not denied as expected (names withheld; see the tally above)"; return 1; }
+            # At least one real permission denial proves PostgREST was reached and enforcing.
+            [ "$DENIED42501" -gt 0 ] || { echo "FAIL [$label] no 42501 denial seen at all"; return 1; }
+          }
+          probe "anon" "" "401/42501 403/42501 404/PGRST205" || FAIL=1
+          if [ "${QA_MODE}" = "on" ]; then
+            probe "authenticated (QA JWT)" "Bearer $QA_TOKEN" "403/42501 404/PGRST205" || FAIL=1
+          else
+            echo "SKIP authenticated (QA JWT): no QA account configured"
+          fi
+          [ "$FAIL" = "0" ]
+
+      - name: Sign the QA session out
+        if: always() && env.QA_MODE == 'on'
+        run: |
+          [ -n "${QA_TOKEN:-}" ] || exit 0
+          HTTP=$(curl -s --max-time 20 -o /dev/null -w "%{http_code}" -X POST \
+            -H "apikey: $SB_KEY" -H "Authorization: Bearer $QA_TOKEN" "$SB_URL/auth/v1/logout" || true)
+          echo "QA sign-out: HTTP $HTTP"
+          # The run must not pass unless the QA session is confirmed revoked.
+          case "$HTTP" in
+            200|204) ;;
+            *) echo "::error::QA sign-out was not confirmed (HTTP $HTTP); see runbook section 4"; exit 1 ;;
+          esac
+
+      - name: Verdict
+        if: success()
+        run: |
+          if [ "${QA_MODE}" = "on" ] && [ "${T7_INCONCLUSIVE:-}" = "1" ]; then
+            echo "RESULT: INCONCLUSIVE: negative controls passed; T7 could not test the own-profile update because the QA profile does not exist yet"
+            echo "::warning::INCONCLUSIVE: sign the QA account in to the staging dashboard once (this creates its profile), then re-run"
+          elif [ "${QA_MODE}" = "on" ]; then
+            echo "RESULT: PASS (negative and positive controls)"
+          else
+            echo "RESULT: INCONCLUSIVE: negative controls passed; positive controls (T7, QA JWT) skipped until the QA account exists"
+            echo "::warning::INCONCLUSIVE: create the QA account and set DASHBOARD_QA_EMAIL / DASHBOARD_QA_PASSWORD, then re-run"
+          fi
