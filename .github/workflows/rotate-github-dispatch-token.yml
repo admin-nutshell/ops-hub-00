@@ -4,7 +4,7 @@ name: Rotate GITHUB_STATUS_DISPATCH_TOKEN on ops-hub-staging (founder-run, no se
 # (status page repository_dispatch, S3 sandbox workflow_dispatch) expired:
 # fix-author's dispatch returned "401 Bad credentials". The founder creates a new
 # token (Actions: read and write, scoped to ops-hub-00 only) and stores it as the
-# repo secret GITHUB_DISPATCH_TOKEN_NEW; this workflow copies it into ONE Coolify
+# repo secret DISPATCH_TOKEN_NEW; this workflow copies it into ONE Coolify
 # app (ops-hub-staging, UUID-anchored with an fqdn check), updating the existing
 # rows in place (Coolify returns 409 on a duplicate key), verifies by digest, and
 # optionally restarts and waits for the deployment. It never starts a stopped app.
@@ -39,12 +39,12 @@ jobs:
       - name: Guard - branch and secret shape
         env:
           TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
-          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+          NEW_VAL: ${{ secrets.DISPATCH_TOKEN_NEW }}
         run: |
           set -euo pipefail
           [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::main only"; exit 1; }
           [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set"; exit 1; }
-          [ -n "$NEW_VAL" ] || { echo "::error::GITHUB_DISPATCH_TOKEN_NEW not set"; exit 1; }
+          [ -n "$NEW_VAL" ] || { echo "::error::DISPATCH_TOKEN_NEW not set"; exit 1; }
           echo "::add-mask::$NEW_VAL"
           case "$NEW_VAL" in *[[:space:]]*) echo "::error::token contains whitespace"; exit 1 ;; esac
           case "$NEW_VAL" in github_pat_*) ;; *) echo "::error::not a fine-grained token (expected a github_pat_ prefix)"; exit 1 ;; esac
@@ -52,7 +52,7 @@ jobs:
 
       - name: Prove the new token works BEFORE writing it anywhere (read-only call, no secret printed)
         env:
-          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+          NEW_VAL: ${{ secrets.DISPATCH_TOKEN_NEW }}
         run: |
           set -euo pipefail
           HTTP=$(curl -s --max-time 30 -o /tmp/wf.json -w "%{http_code}" \
@@ -77,7 +77,7 @@ jobs:
       - name: Update the existing rows in place (or add if none)
         env:
           TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
-          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+          NEW_VAL: ${{ secrets.DISPATCH_TOKEN_NEW }}
         run: |
           set -euo pipefail
           HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
@@ -109,7 +109,7 @@ jobs:
       - name: Verify exactly one Production row matching the new value (digest only)
         env:
           TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
-          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+          NEW_VAL: ${{ secrets.DISPATCH_TOKEN_NEW }}
         run: |
           set -euo pipefail
           HTTP=$(curl -s --max-time 30 -o /tmp/verify.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
