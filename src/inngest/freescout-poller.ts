@@ -17,16 +17,22 @@ const FS_STATUS_ACTIVE = 1;
 const FS_STATE_PUBLISHED = 2;
 const FS_THREAD_TYPE_CUSTOMER = 1;
 
-// Newest-100 window is picked FIRST (cheap: id + subject), then bodies are read only
-// for conversations not yet in `tickets`. Selecting every body each minute re-downloaded
-// the same ~1.5 MB per run (~2 GB/day of Supabase egress) only to discard it via
-// ON CONFLICT DO NOTHING. Same window and same inserted rows as before.
+// The "already ingested" filter runs INSIDE the window, before the LIMIT, so the
+// newest 100 conversations that still need a ticket are selected. (Filtering after the
+// LIMIT meant 100 newer, already-ingested conversations could push an older
+// unprocessed one out of the window and strand it; with a slow poll cadence that is
+// far more likely.) Id + subject are picked first (cheap); bodies are read only for
+// the selected rows, so a poll does not re-download every body (~2 GB/day egress
+// when the old 1-minute poll did). A backlog above 100 drains 100 per poll.
 export const POLL_CONVERSATIONS_SQL = `
   WITH recent AS (
     SELECT c.id, c.subject
       FROM conversations c
      WHERE c.status = $3
        AND c.state  = $4
+       AND NOT EXISTS (
+         SELECT 1 FROM tickets tk WHERE tk.freescout_conversation_id = c.id
+       )
      ORDER BY c.id DESC
      LIMIT 100
   )
@@ -41,9 +47,6 @@ export const POLL_CONVERSATIONS_SQL = `
       ORDER BY t.id ASC
       LIMIT 1) AS body
   FROM recent r
-  WHERE NOT EXISTS (
-    SELECT 1 FROM tickets tk WHERE tk.freescout_conversation_id = r.id
-  )
   ORDER BY r.id DESC
 `;
 
@@ -99,7 +102,7 @@ export const pollFreeScout = inngest.createFunction(
           STAGING_PROJECT_ID,
         ]);
 
-        // Read not-yet-ingested conversations from the newest 100 active published ones,
+        // Read the newest 100 active published conversations that have no ticket yet,
         // with the first customer thread body (see POLL_CONVERSATIONS_SQL).
         const { rows: convRows } = await client.query<{
           conv_id: string; // pg returns bigint as string
