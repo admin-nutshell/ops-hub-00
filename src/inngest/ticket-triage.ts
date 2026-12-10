@@ -364,7 +364,7 @@ export const sweepNewTickets = inngest.createFunction(
   {
     id: "sweep-new-tickets",
     retries: 1,
-    triggers: [{ cron: "*/5 * * * *" }],
+    triggers: [{ cron: "*/15 * * * *" }],
   },
   async ({ step }: InngestCtx) => {
     const tickets = (await step.run("find-new-tickets", async () => {

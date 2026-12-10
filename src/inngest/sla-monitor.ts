@@ -145,7 +145,7 @@ export async function findAndLogBreaches(pool: Pool): Promise<BreachRow[]> {
   }
 }
 
-// Cron: runs every 5 minutes. Detects SLA breaches and logs them.
+// Cron: runs every 15 minutes. Detects SLA breaches and logs them.
 // Step 1 — find + log breaches atomically (dedup via NOT EXISTS).
 // Step 2 — post FreeScout internal notes for human awareness (optional: skipped
 //           if FREESCOUT_DB_URL is absent). Note failures are logged but do not
@@ -154,7 +154,7 @@ export const sweepSlaBreaches = inngest.createFunction(
   {
     id: "sla-monitor",
     retries: 1,
-    triggers: [{ cron: "*/5 * * * *" }],
+    triggers: [{ cron: "*/15 * * * *" }],
   },
   async ({ step }: InngestCtx) => {
     const breached = (await step.run("find-and-log-breaches", () =>

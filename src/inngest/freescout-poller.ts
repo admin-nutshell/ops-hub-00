@@ -66,13 +66,14 @@ export function _resetPool(mock?: Pool): void {
 }
 
 export const pollFreeScout = inngest.createFunction(
-  // Every 5 minutes (was every minute). Inngest's free Hobby plan allows 50,000
+  // Every 6 hours (was every minute). Inngest's free Hobby plan allows 50,000
   // executions a month and counts every scheduled run, even one that finds
   // nothing; a 1-minute poll on both prod and staging alone used ~half the
-  // quota. Intake latency only needs to be well under the downstream 5-minute
-  // triage sweep. The selection query is "conversations not yet in tickets",
+  // quota. Trade-off: a support email can wait up to 6 hours before a
+  // ticket exists (and before the SLA/triage clocks start). Acceptable only while
+  // there are no live customers; tighten to */15 before real support email flows. The selection query is "conversations not yet in tickets",
   // so the cadence does not affect correctness, only latency.
-  { id: "freescout-poll", retries: 2, triggers: [{ cron: "*/5 * * * *" }] },
+  { id: "freescout-poll", retries: 2, triggers: [{ cron: "0 */6 * * *" }] },
   async ({
     step,
   }: {

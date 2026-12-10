@@ -210,7 +210,7 @@ export async function syncTraceName(
   return written;
 }
 
-// Cron: syncs LangFuse per-ticket cost into Supabase every 10 minutes — keeps
+// Cron: syncs LangFuse per-ticket cost into Supabase every 15 minutes — keeps
 // dashboard freshness comfortably under the 15-minute bar (Data Engineer
 // quality bar). Looks back 24h on every run: cheap at current ticket volume
 // and covers any run that failed/was skipped since the last success (the
@@ -224,7 +224,7 @@ export async function syncTraceName(
 // env vars (today: ops-hub-prod — same choice already made for
 // POLLING_ENABLED, see freescout-poller.ts).
 export const syncAgentCosts = inngest.createFunction(
-  { id: "agent-cost-sync", retries: 2, triggers: [{ cron: "*/10 * * * *" }] },
+  { id: "agent-cost-sync", retries: 2, triggers: [{ cron: "*/15 * * * *" }] },
   async ({ step }: InngestCtx) => {
     if (process.env.AGENT_COST_SYNC_ENABLED !== "true") {
       return { synced: 0 };
