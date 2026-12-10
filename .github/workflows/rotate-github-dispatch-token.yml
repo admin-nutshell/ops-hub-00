@@ -1,0 +1,148 @@
+name: Rotate GITHUB_STATUS_DISPATCH_TOKEN on ops-hub-staging (founder-run, no secret printed)
+
+# The fine-grained PAT that lets the backend dispatch ops-hub-00's own workflows
+# (status page repository_dispatch, S3 sandbox workflow_dispatch) expired:
+# fix-author's dispatch returned "401 Bad credentials". The founder creates a new
+# token (Actions: read and write, scoped to ops-hub-00 only) and stores it as the
+# repo secret GITHUB_DISPATCH_TOKEN_NEW; this workflow copies it into ONE Coolify
+# app (ops-hub-staging, UUID-anchored with an fqdn check), updating the existing
+# rows in place (Coolify returns 409 on a duplicate key), verifies by digest, and
+# optionally restarts and waits for the deployment. It never starts a stopped app.
+# Staging only: prod does not use this token for the S3 pipeline today.
+
+on:
+  workflow_dispatch:
+    inputs:
+      restart:
+        description: "Restart ops-hub-staging afterwards so it picks the token up (only if it is running)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ops-hub-staging-env
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  STAGING_UUID: "ajqplom2mghf5a8h6vf1q6xg"
+  KEY: "GITHUB_STATUS_DISPATCH_TOKEN"
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DO_RESTART: ${{ inputs.restart }}
+    steps:
+      - name: Guard - branch and secret shape
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::main only"; exit 1; }
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set"; exit 1; }
+          [ -n "$NEW_VAL" ] || { echo "::error::GITHUB_DISPATCH_TOKEN_NEW not set"; exit 1; }
+          echo "::add-mask::$NEW_VAL"
+          case "$NEW_VAL" in *[[:space:]]*) echo "::error::token contains whitespace"; exit 1 ;; esac
+          case "$NEW_VAL" in github_pat_*) ;; *) echo "::error::not a fine-grained token (expected a github_pat_ prefix)"; exit 1 ;; esac
+          echo "Token shape: length=${#NEW_VAL}"
+
+      - name: Prove the new token works BEFORE writing it anywhere (read-only call, no secret printed)
+        env:
+          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/wf.json -w "%{http_code}" \
+            -H "Authorization: Bearer $NEW_VAL" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/s3-fix-sandbox.yml")
+          echo "GET s3-fix-sandbox.yml workflow with the new token -> HTTP $HTTP"
+          [ "$HTTP" = "200" ] || { echo "::error::the new token cannot read this repo's workflows (wrong repo scope or permission); nothing was written"; exit 1; }
+
+      - name: Resolve app and confirm it is ops-hub-staging
+        id: app
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/app.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json" "$COOLIFY_BASE/applications/$STAGING_UUID")
+          [ "$HTTP" = "200" ] || { echo "::error::GET application -> HTTP $HTTP"; exit 1; }
+          FQDN=$(jq -r '.fqdn // ""' /tmp/app.json | sed 's#,.*##; s#/$##')
+          echo "Resolved: fqdn=$FQDN status=$(jq -r '.status // ""' /tmp/app.json)"
+          case "$FQDN" in https://*ops-hub-staging*) ;; *) echo "::error::fqdn is not ops-hub-staging; refusing"; exit 1 ;; esac
+
+      - name: Update the existing rows in place (or add if none)
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json" "$COOLIFY_BASE/applications/$STAGING_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::GET envs -> HTTP $HTTP; nothing changed"; exit 1; }
+          jq -e 'type == "array"' /tmp/envs.json > /dev/null || { echo "::error::envs response is not a list"; exit 1; }
+          ROWS=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/envs.json)
+          echo "Existing $KEY rows: $ROWS"
+          if [ "$ROWS" = "0" ]; then
+            HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
+              "$COOLIFY_BASE/applications/$STAGING_UUID/envs" \
+              -d "$(jq -n --arg k "$KEY" --arg v "$NEW_VAL" '{key:$k,value:$v}')")
+            echo "POST (new) -> HTTP $HTTP"
+            case "$HTTP" in 200|201) ;; *) echo "::error::failed to add"; exit 1 ;; esac
+          else
+            for PREVIEW in false true; do
+              N=$(jq -r --arg k "$KEY" --argjson p "$PREVIEW" '[.[] | select(.key == $k and .is_preview == $p)] | length' /tmp/envs.json)
+              [ "$N" != "0" ] || continue
+              HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X PATCH \
+                -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
+                "$COOLIFY_BASE/applications/$STAGING_UUID/envs" \
+                -d "$(jq -n --arg k "$KEY" --arg v "$NEW_VAL" --argjson p "$PREVIEW" '{key:$k,value:$v,is_preview:$p}')")
+              echo "PATCH (is_preview=$PREVIEW) -> HTTP $HTTP"
+              case "$HTTP" in 200|201) ;; *) echo "::error::failed to update (HTTP $HTTP); existing value unchanged"; exit 1 ;; esac
+            done
+          fi
+
+      - name: Verify exactly one Production row matching the new value (digest only)
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+          NEW_VAL: ${{ secrets.GITHUB_DISPATCH_TOKEN_NEW }}
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/verify.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json" "$COOLIFY_BASE/applications/$STAGING_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::GET envs -> HTTP $HTTP"; exit 1; }
+          N=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)] | length' /tmp/verify.json)
+          [ "$N" = "1" ] || { echo "::error::Production-scope rows = $N (expected 1)"; exit 1; }
+          GOT=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)][0].value' /tmp/verify.json | tr -d '\n' | sha256sum | cut -c1-12)
+          WANT=$(printf '%s' "$NEW_VAL" | sha256sum | cut -c1-12)
+          [ "$GOT" = "$WANT" ] || { echo "::error::value digest mismatch"; exit 1; }
+          echo "$KEY: 1 Production row, value matches the new secret (digest check)."
+
+      - name: Restart and wait for the deployment (only if requested and running)
+        if: ${{ inputs.restart }}
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          STATUS=$(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_UUID" | jq -r '.status // ""')
+          echo "Status immediately before restart: $STATUS"
+          case "$STATUS" in running*) ;; *) echo "::error::app is '$STATUS', not running - never starting a stopped app. Token is stored and applies on the next start."; exit 1 ;; esac
+          HTTP=$(curl -s --max-time 60 -o /tmp/restart.json -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$STAGING_UUID/restart")
+          echo "restart -> HTTP $HTTP"
+          case "$HTTP" in 200|201|202) ;; *) echo "::error::restart failed"; exit 1 ;; esac
+          DEP=$(jq -r '.deployment_uuid // empty' /tmp/restart.json)
+          [ -n "$DEP" ] || { echo "::error::no deployment_uuid"; exit 1; }
+          for i in $(seq 1 40); do
+            S=$(curl -s --max-time 15 -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/deployments/$DEP" | jq -r '.status // empty')
+            echo "deployment attempt $i: $S"
+            [ "$S" = "finished" ] && exit 0
+            case "$S" in failed|error|cancelled*) echo "::error::deployment ended as '$S'"; exit 1 ;; esac
+            sleep 10
+          done
+          echo "::error::deployment did not finish in time"; exit 1
