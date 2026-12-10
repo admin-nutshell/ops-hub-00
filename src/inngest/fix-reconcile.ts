@@ -120,7 +120,7 @@ const RECONCILE_GRACE_MS = 2 * 60 * 1000;
 // jobs' worst case, so a false "abandoned" verdict on a merely-slow-to-start
 // run is unlikely. Erring toward "skip, try again next tick" over "fail" is
 // deliberate: a wrongly-failed attempt is a worse outcome than one more
-// 5-minute wait.
+// 15-minute wait.
 const RECONCILE_ABANDON_MS = 45 * 60 * 1000;
 
 const RECONCILE_BATCH_SIZE = 20;
@@ -567,14 +567,14 @@ export async function reconcileOnce(
 
 type InngestCtx = Parameters<Parameters<typeof inngest.createFunction>[1]>[0];
 
-// Cron: every 5 minutes. See file header for the exactly-one-environment
+// Cron: every 15 minutes. See file header for the exactly-one-environment
 // gate and why RECONCILE_PRODUCT_IDS must be set (defaults to the one pilot
 // product). One step.run wrapping the whole sweep — same granularity as
 // fix-author.ts's single "author-fix" step (a cron tick is naturally
 // re-runnable and every DB write here is already conditional/idempotent, so
 // there's no partial-progress case worth splitting into finer steps).
 export const fixReconcile = inngest.createFunction(
-  { id: "fix-reconcile", retries: 2, triggers: [{ cron: "*/5 * * * *" }] },
+  { id: "fix-reconcile", retries: 2, triggers: [{ cron: "*/15 * * * *" }] },
   async ({ step }: InngestCtx) => {
     if (process.env.FIX_RECONCILE_ENABLED !== "true") {
       return { resolved: 0, skipped: 0, errored: 0 };
