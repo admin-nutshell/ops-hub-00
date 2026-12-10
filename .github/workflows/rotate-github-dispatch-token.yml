@@ -3,7 +3,7 @@ name: Rotate GITHUB_STATUS_DISPATCH_TOKEN on ops-hub-staging (founder-run, no se
 # The fine-grained PAT that lets the backend dispatch ops-hub-00's own workflows
 # (status page repository_dispatch, S3 sandbox workflow_dispatch) expired:
 # fix-author's dispatch returned "401 Bad credentials". The founder creates a new
-# token (Actions: read and write, scoped to ops-hub-00 only) and stores it as the
+# token (repository permissions Actions: Read and write AND Contents: Read and write, scoped to ops-hub-00 only; Actions covers the S3 sandbox workflow_dispatch, Contents covers the status page's repository_dispatch) and stores it as the
 # repo secret DISPATCH_TOKEN_NEW; this workflow copies it into ONE Coolify
 # app (ops-hub-staging, UUID-anchored with an fqdn check), updating the existing
 # rows in place (Coolify returns 409 on a duplicate key), verifies by digest, and
@@ -58,7 +58,7 @@ jobs:
           HTTP=$(curl -s --max-time 30 -o /tmp/wf.json -w "%{http_code}" \
             -H "Authorization: Bearer $NEW_VAL" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/s3-fix-sandbox.yml")
-          echo "GET s3-fix-sandbox.yml workflow with the new token -> HTTP $HTTP"
+          echo "GET s3-fix-sandbox.yml workflow with the new token -> HTTP $HTTP (read-only: proves repo scope and Actions-read; the Actions-write and Contents-write permissions cannot be proven without a mutating call and are a founder-checked requirement)"
           [ "$HTTP" = "200" ] || { echo "::error::the new token cannot read this repo's workflows (wrong repo scope or permission); nothing was written"; exit 1; }
 
       - name: Resolve app and confirm it is ops-hub-staging
@@ -102,7 +102,7 @@ jobs:
                 "$COOLIFY_BASE/applications/$STAGING_UUID/envs" \
                 -d "$(jq -n --arg k "$KEY" --arg v "$NEW_VAL" --argjson p "$PREVIEW" '{key:$k,value:$v,is_preview:$p}')")
               echo "PATCH (is_preview=$PREVIEW) -> HTTP $HTTP"
-              case "$HTTP" in 200|201) ;; *) echo "::error::failed to update (HTTP $HTTP); existing value unchanged"; exit 1 ;; esac
+              case "$HTTP" in 200|201) ;; *) echo "::error::failed to update the is_preview=$PREVIEW row (HTTP $HTTP); an earlier row may already have been changed - check the stored state before re-running"; exit 1 ;; esac
             done
           fi
 
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           STATUS=$(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
             "$COOLIFY_BASE/applications/$STAGING_UUID" | jq -r '.status // ""')
-          echo "Status immediately before restart: $STATUS"
+          echo "Status immediately before restart: $STATUS (a concurrent main-deploy stop can still land between this check and the restart; Coolify restart of a just-stopped app is a known, accepted, narrow window shared with rotate-inngest-keys.yml)"
           case "$STATUS" in running*) ;; *) echo "::error::app is '$STATUS', not running - never starting a stopped app. Token is stored and applies on the next start."; exit 1 ;; esac
           HTTP=$(curl -s --max-time 60 -o /tmp/restart.json -w "%{http_code}" -X POST \
             -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$STAGING_UUID/restart")
