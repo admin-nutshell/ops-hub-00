@@ -105,6 +105,13 @@ jobs:
             echo "::add-mask::$NEW_SIGNING_KEY"
             case "$NEW_SIGNING_KEY" in *[[:space:]]*) echo "::error::INNGEST_NEW_SIGNING_KEY contains whitespace"; exit 1 ;; esac
             case "$NEW_SIGNING_KEY" in signkey-*) ;; *) echo "::error::INNGEST_NEW_SIGNING_KEY does not start with signkey- (wrong value saved?)"; exit 1 ;; esac
+            # Shape only (length and characters), never the value: Inngest signing keys are
+            # signkey-<env>-<hex>. A truncated or altered paste passes the prefix check but is
+            # rejected by Inngest with "signing key is invalid".
+            SK_TAIL="${NEW_SIGNING_KEY##*-}"
+            echo "Signing key shape: total length=${#NEW_SIGNING_KEY}, hex-part length=${#SK_TAIL}"
+            case "$SK_TAIL" in *[!0-9a-fA-F]*) echo "::error::INNGEST_NEW_SIGNING_KEY has non-hex characters after the last dash (altered or truncated paste?)"; exit 1 ;; esac
+            [ "${#SK_TAIL}" -ge 32 ] || { echo "::error::INNGEST_NEW_SIGNING_KEY hex part is only ${#SK_TAIL} characters (truncated paste?)"; exit 1; }
           fi
           if [ "$TARGET" = "prod" ] && [ "$CONFIRM" != "rotate-inngest-keys-on-ops-hub-prod" ]; then
             echo "::error::target=prod requires the exact confirmation phrase, typed by the founder."; exit 1
