@@ -823,10 +823,10 @@ export async function draftPrSweepOnce(
 
 type InngestCtx = Parameters<Parameters<typeof inngest.createFunction>[1]>[0];
 
-// Cron: every 5 minutes, same cadence as fix-reconcile. See file header for
+// Cron: every 15 minutes, same cadence as fix-reconcile. See file header for
 // the exactly-one-environment gate and product enumeration rationale.
 export const draftPrCreate = inngest.createFunction(
-  { id: "draft-pr-create", retries: 2, triggers: [{ cron: "*/5 * * * *" }] },
+  { id: "draft-pr-create", retries: 2, triggers: [{ cron: "*/15 * * * *" }] },
   async ({ step }: InngestCtx) => {
     if (process.env.DRAFT_PR_ENABLED !== "true") {
       return { created: 0, skipped: 0, errored: 0 };

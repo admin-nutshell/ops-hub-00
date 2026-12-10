@@ -85,12 +85,12 @@ export const resolveTicket = inngest.createFunction(
 
 // Cron sweep: finds responded tickets older than AUTO_RESOLVE_HOURS and dispatches
 // ops-hub/ticket.resolve events so resolveTicket handles each with its own retry budget.
-// Runs every 15 minutes; LIMIT 20 guards against runaway scans.
+// Runs every 30 minutes; LIMIT 20 guards against runaway scans.
 export const sweepRespondedTickets = inngest.createFunction(
   {
     id: "sweep-responded-tickets",
     retries: 1,
-    triggers: [{ cron: "*/15 * * * *" }],
+    triggers: [{ cron: "*/30 * * * *" }],
   },
   async ({ step }: InngestCtx) => {
     const tickets = (await step.run("find-responded-tickets", async () => {

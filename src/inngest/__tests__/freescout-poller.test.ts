@@ -147,16 +147,18 @@ describe("pollFreeScout dedup logic", () => {
     expect(events[0].data.tenant_id).toBe(STAGING_TENANT_ID);
   });
 
-  it("poll SQL windows the newest 100 first, then excludes already-ingested conversations", async () => {
+  it("poll SQL excludes already-ingested conversations BEFORE the 100-row limit", async () => {
     const { POLL_CONVERSATIONS_SQL } = await import("../freescout-poller");
     const sql = POLL_CONVERSATIONS_SQL.replace(/\s+/g, " ");
 
-    // Window must be chosen before the ingested filter (same candidates as the old query).
+    // The ingested filter must sit inside the window, before LIMIT, so 100 newer
+    // already-ticketed conversations can never push an older unprocessed one out.
     const windowAt = sql.indexOf("LIMIT 100");
     const filterAt = sql.indexOf("NOT EXISTS");
     expect(windowAt).toBeGreaterThan(-1);
-    expect(filterAt).toBeGreaterThan(windowAt);
-    expect(sql).toContain("tk.freescout_conversation_id = r.id");
+    expect(filterAt).toBeGreaterThan(-1);
+    expect(filterAt).toBeLessThan(windowAt);
+    expect(sql).toContain("tk.freescout_conversation_id = c.id");
 
     // Bodies are only read in the outer select, never for the whole window.
     const recentCte = sql.slice(0, windowAt);
