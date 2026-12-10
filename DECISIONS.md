@@ -10053,4 +10053,13 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   plus Fable B1-B7, #609 findings 1/2/4 and CodeRabbit (a)-(f): the public log prints fixed test
   ids and counts only; read-only via `begin read only` (pooler-safe, not PGOPTIONS); a marker
   write failure after verifyOtp revokes the new session. → ADR-0011 "Landing on main"
+2026-12-10 [Coordinator] ADR-0011 PR 4b-ii (#611) merged to main (75696ff) and the staging deploy
+  went green. Process finding: #609 and #610 had shown as "merged" but were stacked on side
+  branches (base != main), so their content never reached main; #611 re-landed both. Rule: a
+  stacked PR must be retargeted to main before the PR beneath it merges; verify a merge by checking
+  the file exists on origin/main, not by the PR's state. CodeRabbit was rate-limited for hours and
+  its stale CHANGES_REQUESTED reviews (every finding fixed and resolved, all minor runbook nits)
+  were dismissed at the founder's explicit direction ("skip CodeRabbit"), then a normal squash
+  merge; --admin was not used. The next live step (founder-gated) is the dashboard-auth live RLS
+  workflow, INCONCLUSIVE until the QA account exists. → PR #611
 ```
