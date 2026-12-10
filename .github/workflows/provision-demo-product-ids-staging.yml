@@ -1,0 +1,174 @@
+name: Provision S3 demo-product IDs on ops-hub-staging (RECONCILE_PRODUCT_IDS / DRAFT_PR_PRODUCT_IDS)
+
+# Widens fix-reconcile and draft-pr-create (src/inngest/fix-reconcile.ts,
+# draft-pr.ts) from the single TTS pilot product to the pilot PLUS the
+# throwaway "Fix Demo" product (repo admin-nutshell/ops-hub-fix-demo), so one
+# attempt can be taken all the way to a draft PR on harmless data (FQ-80
+# option C). Config-only: both jobs read these comma-separated lists from env
+# by design; no code change.
+#
+# Same discipline as provision-s3-staging-flags.yml: anchored by app UUID with
+# an fqdn check, delete-then-set (Coolify Save appends rows), NO start/restart
+# step (staging's stopped state is untouched; only the founder's own
+# start-ops-hub-staging.yml brings it up), workflow_dispatch only.
+# Rollback: mode=delete removes both vars (jobs fall back to the pilot default).
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'set = provision both lists (no restart); delete = remove both (back to pilot-only default)'
+        required: false
+        default: 'set'
+        type: choice
+        options: ['set', 'delete']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-hub-staging-env
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  # Stable Coolify app UUID for ops-hub-staging — does not change on redeploy
+  # (main-deploy.yml precedent). Verified against a live fqdn check below.
+  OPS_HUB_STAGING_UUID: "ajqplom2mghf5a8h6vf1q6xg"
+  # Non-secret product row ids: the TTS pilot, then the throwaway Fix Demo product.
+  PRODUCT_IDS: "8bafa6a6-4d80-4983-89bc-e536d3dba672,f69541e8-9c8c-45ce-8fe0-c97b0df51da9"
+
+jobs:
+  provision:
+    name: Provision S3 demo-product IDs on ops-hub-staging
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+
+    steps:
+      - name: Resolve mode
+        id: mode
+        run: |
+          set -euo pipefail
+          echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+
+      - name: Guard — required secret present
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set"; exit 1; }
+
+      - name: Confirm this UUID really is ops-hub-staging (not prod, not a stale pin)
+        run: |
+          set -euo pipefail
+          HTTP=$(curl -s --max-time 30 -o /tmp/app.json -w "%{http_code}" \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID")
+          [ "$HTTP" = "200" ] || { echo "::error::GET /applications/$OPS_HUB_STAGING_UUID -> HTTP $HTTP"; cat /tmp/app.json; exit 1; }
+          FQDN=$(jq -r '.fqdn // ""' /tmp/app.json)
+          NAME=$(jq -r '.name // ""' /tmp/app.json)
+          STATUS=$(jq -r '.status // ""' /tmp/app.json)
+          echo "Resolved app: name=$NAME fqdn=$FQDN status=$STATUS"
+          case "$FQDN" in
+            *ops-hub-staging*) echo "Confirmed: fqdn contains ops-hub-staging." ;;
+            *) echo "::error::fqdn '$FQDN' does not look like ops-hub-staging — refusing to write env vars. Verify OPS_HUB_STAGING_UUID before re-running."; exit 1 ;;
+          esac
+          echo "Current status: $STATUS (this workflow does not start/restart the app regardless of this value)."
+
+      - name: Delete existing RECONCILE_PRODUCT_IDS / DRAFT_PR_PRODUCT_IDS entries (idempotent, handles Coolify's append-not-upsert Save)
+        run: |
+          set -euo pipefail
+          curl -s --max-time 30 -o /tmp/envs.json \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID/envs"
+          for KEY in RECONCILE_PRODUCT_IDS DRAFT_PR_PRODUCT_IDS; do
+            COUNT=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/envs.json 2>/dev/null || echo 0)
+            echo "Existing $KEY entries: $COUNT"
+            for eu in $(jq -r --arg k "$KEY" '.[] | select(.key == $k) | .uuid' /tmp/envs.json 2>/dev/null); do
+              DEL=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X DELETE \
+                -H "Authorization: Bearer $TOKEN" \
+                "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID/envs/$eu")
+              echo "  DELETE $KEY $eu -> HTTP $DEL"
+            done
+          done
+
+      - name: Set RECONCILE_PRODUCT_IDS and DRAFT_PR_PRODUCT_IDS (pilot + demo product)
+        if: steps.mode.outputs.mode == 'set'
+        run: |
+          set -euo pipefail
+          set_var() {
+            KEY="$1"; VAL="$2"
+            HTTP=$(curl -s --max-time 30 -o /tmp/set-var.json -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Content-Type: application/json" -H "Accept: application/json" \
+              "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID/envs" \
+              -d "$(jq -n --arg k "$KEY" --arg v "$VAL" '{key:$k,value:$v}')")
+            echo "POST $KEY=$VAL -> HTTP $HTTP"
+            if [ "$HTTP" != "200" ] && [ "$HTTP" != "201" ]; then
+              echo "::error::failed to set $KEY (HTTP $HTTP)"; cat /tmp/set-var.json | head -5; exit 1
+            fi
+          }
+          set_var "RECONCILE_PRODUCT_IDS" "$PRODUCT_IDS"
+          set_var "DRAFT_PR_PRODUCT_IDS" "$PRODUCT_IDS"
+
+      - name: Verify — presence, single row (Production scope), correct value
+        run: |
+          set -euo pipefail
+          curl -s --max-time 30 -o /tmp/verify.json \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID/envs"
+
+          FAIL=0
+          # Same two-scope discipline as provision-github-app-env-staging.yml:
+          # Coolify keeps a genuinely separate row per key for "Production"
+          # (is_preview:false, what the running container reads) and "Preview
+          # Deployments" (is_preview:true) scopes. A real duplicate is two rows
+          # sharing BOTH the same key AND the same is_preview value.
+          for KEY in RECONCILE_PRODUCT_IDS DRAFT_PR_PRODUCT_IDS; do
+            jq -r --arg k "$KEY" '.[] | select(.key == $k) | "  scope: key=\(.key) is_preview=\(.is_preview) uuid=\(.uuid) value=\(.value)"' /tmp/verify.json
+
+            if [ "${{ steps.mode.outputs.mode }}" = "delete" ]; then
+              TOTAL=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/verify.json)
+              if [ "$TOTAL" != "0" ]; then
+                echo "::error::$KEY still has $TOTAL row(s) (any scope) after delete"; FAIL=1
+              else
+                echo "$KEY: 0 rows in any scope (deleted, as expected)"
+              fi
+              continue
+            fi
+
+            PROD_COUNT=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)] | length' /tmp/verify.json)
+            if [ "$PROD_COUNT" != "1" ]; then
+              echo "::error::$KEY (Production scope, is_preview=false) has $PROD_COUNT row(s) — expected exactly 1"; FAIL=1
+              continue
+            fi
+            VAL=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)][0].value' /tmp/verify.json)
+            if [ "$VAL" != "$PRODUCT_IDS" ]; then
+              echo "::error::$KEY (Production scope) = '$VAL', expected '$PRODUCT_IDS'"; FAIL=1
+              continue
+            fi
+            echo "$KEY (Production scope): 1 row, value matches"
+          done
+
+          [ "$FAIL" -eq 0 ] || { echo "::error::verification failed — see above"; exit 1; }
+          echo "Verification passed."
+
+      - name: Confirm staging status is unchanged by this workflow
+        if: always()
+        run: |
+          curl -s --max-time 15 -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID" | jq '{status, fqdn, restart_count, last_online_at}' \
+            || true
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "==========================================================="
+          echo " S3 demo-product IDs — ops-hub-staging ($OPS_HUB_STAGING_UUID)"
+          echo " mode: ${{ steps.mode.outputs.mode }}"
+          echo "==========================================================="
+          echo "No start/restart performed — staging's running/stopped state"
+          echo "is unaffected by this workflow either way."
+          echo ""
+          echo "Once the founder starts staging (start-ops-hub-staging.yml,"
+          echo "their own typed confirmation), fix-reconcile and draft-pr-create"
+          echo "will cover both the pilot and the Fix Demo product."
