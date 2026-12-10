@@ -88,6 +88,10 @@ jobs:
                 -H "Authorization: Bearer $TOKEN" \
                 "$COOLIFY_BASE/applications/$OPS_HUB_STAGING_UUID/envs/$eu")
               echo "  DELETE $KEY $eu -> HTTP $DEL"
+              case "$DEL" in
+                200|204) ;;
+                *) echo "::error::failed to delete existing $KEY row $eu (HTTP $DEL); stopping before any replacement is posted"; exit 1 ;;
+              esac
             done
           done
 
@@ -161,14 +165,22 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
           echo "==========================================================="
           echo " S3 demo-product IDs — ops-hub-staging ($OPS_HUB_STAGING_UUID)"
-          echo " mode: ${{ steps.mode.outputs.mode }}"
+          echo " mode: ${{ steps.mode.outputs.mode }}   job status: $JOB_STATUS"
           echo "==========================================================="
           echo "No start/restart performed — staging's running/stopped state"
           echo "is unaffected by this workflow either way."
           echo ""
-          echo "Once the founder starts staging (start-ops-hub-staging.yml,"
-          echo "their own typed confirmation), fix-reconcile and draft-pr-create"
-          echo "will cover both the pilot and the Fix Demo product."
+          if [ "$JOB_STATUS" != "success" ]; then
+            echo "Provisioning did NOT complete successfully; coverage is unchanged or unverified."
+          elif [ "${{ steps.mode.outputs.mode }}" = "set" ]; then
+            echo "Verified: once the founder starts staging (start-ops-hub-staging.yml,"
+            echo "their own typed confirmation), fix-reconcile and draft-pr-create"
+            echo "will cover both the pilot and the Fix Demo product."
+          else
+            echo "Deleted: both jobs fall back to their pilot-only default."
+          fi
