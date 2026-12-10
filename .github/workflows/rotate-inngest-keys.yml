@@ -1,0 +1,227 @@
+name: Rotate Inngest keys into a Coolify app (founder-run, one target per run)
+
+# Inngest account migration (old account -> support@inatechshell.ca account).
+# Writes the NEW account's keys, stored as GitHub secrets by the founder
+# (INNGEST_NEW_SIGNING_KEY, INNGEST_NEW_EVENT_KEY), into ONE Coolify app per
+# run. Secrets are never printed: values are masked, and verification compares
+# SHA-256 digests only.
+#
+#   target = staging            -> ops-hub-staging           INNGEST_SIGNING_KEY + INNGEST_EVENT_KEY
+#   target = dashboard-staging  -> ops-hub-dashboard-staging INNGEST_EVENT_KEY only
+#   target = prod               -> ops-hub-prod              INNGEST_SIGNING_KEY + INNGEST_EVENT_KEY
+#
+# Same discipline as the other Coolify provisioning workflows: anchored by app
+# UUID with an fqdn check, delete-then-set (Coolify's POST appends rows), a
+# failed DELETE stops the run before anything is posted, and a verify step
+# requires exactly one Production-scope row per key matching the new value.
+#
+# Changing env vars does NOT apply to a running container. `restart` (default
+# false) restarts the target so it picks the keys up; `sync` (default false)
+# then PUTs <fqdn>/api/inngest so the app registers itself with the new
+# account. Neither starts an app that is stopped.
+#
+# PROD IS FOUNDER-GATED: target=prod requires `confirm` to equal the exact
+# phrase below. It must be typed by the founder in the dispatch UI; no agent
+# may supply it (see start-ops-hub-staging.yml header and the incident it
+# documents).
+#
+# Rollback: the old account and its keys are untouched until the founder
+# deletes them. Re-run with the old values stored in the same two secrets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which app to write the new keys into'
+        required: true
+        type: choice
+        options: ['staging', 'dashboard-staging', 'prod']
+      restart:
+        description: 'Restart the app afterwards so the new keys take effect (target must already be running)'
+        required: false
+        default: false
+        type: boolean
+      sync:
+        description: 'After restart, PUT /api/inngest so the app registers with the new Inngest account (staging and prod only)'
+        required: false
+        default: false
+        type: boolean
+      confirm:
+        description: "ONLY for target=prod: type 'rotate-inngest-keys-on-ops-hub-prod' (founder only; never agent-supplied)"
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rotate-inngest-keys
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  STAGING_UUID: "ajqplom2mghf5a8h6vf1q6xg"
+  DASHBOARD_STAGING_UUID: "r14c3p7jzwo4wxyprd4yxyev"
+  PROD_UUID: "sbke5gqru1n54rj7gssgca2y"
+
+jobs:
+  rotate:
+    name: Rotate Inngest keys (${{ inputs.target }})
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      NEW_SIGNING_KEY: ${{ secrets.INNGEST_NEW_SIGNING_KEY }}
+      NEW_EVENT_KEY: ${{ secrets.INNGEST_NEW_EVENT_KEY }}
+      TARGET: ${{ inputs.target }}
+      CONFIRM: ${{ inputs.confirm }}
+      DO_RESTART: ${{ inputs.restart }}
+      DO_SYNC: ${{ inputs.sync }}
+    steps:
+      - name: Guard — secrets present, prod confirmation, sync only where it applies
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set"; exit 1; }
+          [ -n "$NEW_EVENT_KEY" ] || { echo "::error::INNGEST_NEW_EVENT_KEY not set"; exit 1; }
+          echo "::add-mask::$NEW_EVENT_KEY"
+          if [ "$TARGET" != "dashboard-staging" ]; then
+            [ -n "$NEW_SIGNING_KEY" ] || { echo "::error::INNGEST_NEW_SIGNING_KEY not set"; exit 1; }
+            echo "::add-mask::$NEW_SIGNING_KEY"
+          fi
+          if [ "$TARGET" = "prod" ] && [ "$CONFIRM" != "rotate-inngest-keys-on-ops-hub-prod" ]; then
+            echo "::error::target=prod requires the exact confirmation phrase, typed by the founder."; exit 1
+          fi
+          if [ "$TARGET" = "dashboard-staging" ] && [ "$DO_SYNC" = "true" ]; then
+            echo "::error::sync does not apply to dashboard-staging (it serves no Inngest functions)."; exit 1
+          fi
+
+      - name: Resolve target app and confirm it is the right one
+        id: app
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            staging) UUID="$STAGING_UUID"; WANT="ops-hub-staging"; KEYS="INNGEST_SIGNING_KEY INNGEST_EVENT_KEY" ;;
+            dashboard-staging) UUID="$DASHBOARD_STAGING_UUID"; WANT="ops-dashboard-staging"; KEYS="INNGEST_EVENT_KEY" ;;
+            prod) UUID="$PROD_UUID"; WANT="ops-hub-prod"; KEYS="INNGEST_SIGNING_KEY INNGEST_EVENT_KEY" ;;
+            *) echo "::error::unknown target"; exit 1 ;;
+          esac
+          HTTP=$(curl -s --max-time 30 -o /tmp/app.json -w "%{http_code}" \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$UUID")
+          [ "$HTTP" = "200" ] || { echo "::error::GET application -> HTTP $HTTP"; exit 1; }
+          FQDN=$(jq -r '.fqdn // ""' /tmp/app.json)
+          STATUS=$(jq -r '.status // ""' /tmp/app.json)
+          echo "Resolved: fqdn=$FQDN status=$STATUS"
+          case "$FQDN" in
+            *"$WANT"*) echo "Confirmed fqdn matches $WANT." ;;
+            *) echo "::error::fqdn '$FQDN' does not match '$WANT' - refusing to write keys."; exit 1 ;;
+          esac
+          { echo "uuid=$UUID"; echo "keys=$KEYS"; echo "fqdn=$FQDN"; echo "status=$STATUS"; } >> "$GITHUB_OUTPUT"
+
+      - name: Delete existing key rows (fails closed on any delete error)
+        env:
+          UUID: ${{ steps.app.outputs.uuid }}
+          KEYS: ${{ steps.app.outputs.keys }}
+        run: |
+          set -euo pipefail
+          curl -s --max-time 30 -o /tmp/envs.json -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json" "$COOLIFY_BASE/applications/$UUID/envs"
+          for KEY in $KEYS; do
+            echo "Existing $KEY rows: $(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/envs.json)"
+            for eu in $(jq -r --arg k "$KEY" '.[] | select(.key == $k) | .uuid' /tmp/envs.json); do
+              DEL=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X DELETE \
+                -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$UUID/envs/$eu")
+              echo "  DELETE $KEY $eu -> HTTP $DEL"
+              case "$DEL" in 200|204) ;; *) echo "::error::delete failed (HTTP $DEL); stopping before any key is posted"; exit 1 ;; esac
+            done
+          done
+
+      - name: Set the new keys (values never printed)
+        env:
+          UUID: ${{ steps.app.outputs.uuid }}
+          KEYS: ${{ steps.app.outputs.keys }}
+        run: |
+          set -euo pipefail
+          for KEY in $KEYS; do
+            case "$KEY" in
+              INNGEST_SIGNING_KEY) VAL="$NEW_SIGNING_KEY" ;;
+              INNGEST_EVENT_KEY) VAL="$NEW_EVENT_KEY" ;;
+            esac
+            HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
+              "$COOLIFY_BASE/applications/$UUID/envs" \
+              -d "$(jq -n --arg k "$KEY" --arg v "$VAL" '{key:$k,value:$v}')")
+            echo "POST $KEY -> HTTP $HTTP"
+            case "$HTTP" in 200|201) ;; *) echo "::error::failed to set $KEY (HTTP $HTTP)"; exit 1 ;; esac
+          done
+
+      - name: Verify exactly one Production-scope row per key matching the new value (digests only)
+        env:
+          UUID: ${{ steps.app.outputs.uuid }}
+          KEYS: ${{ steps.app.outputs.keys }}
+        run: |
+          set -euo pipefail
+          curl -s --max-time 30 -o /tmp/verify.json -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json" "$COOLIFY_BASE/applications/$UUID/envs"
+          FAIL=0
+          for KEY in $KEYS; do
+            case "$KEY" in
+              INNGEST_SIGNING_KEY) WANT="$NEW_SIGNING_KEY" ;;
+              INNGEST_EVENT_KEY) WANT="$NEW_EVENT_KEY" ;;
+            esac
+            N=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)] | length' /tmp/verify.json)
+            if [ "$N" != "1" ]; then echo "::error::$KEY Production-scope rows = $N (expected 1)"; FAIL=1; continue; fi
+            GOT_D=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k and .is_preview == false)][0].value' /tmp/verify.json | tr -d '\n' | sha256sum | cut -c1-12)
+            WANT_D=$(printf '%s' "$WANT" | sha256sum | cut -c1-12)
+            if [ "$GOT_D" != "$WANT_D" ]; then echo "::error::$KEY value digest mismatch"; FAIL=1; continue; fi
+            echo "$KEY: 1 Production row, value matches the new secret (digest check)."
+          done
+          [ "$FAIL" -eq 0 ] || exit 1
+
+      - name: Restart the app so it reads the new keys (only if requested)
+        if: ${{ inputs.restart }}
+        env:
+          UUID: ${{ steps.app.outputs.uuid }}
+          APP_STATUS: ${{ steps.app.outputs.status }}
+        run: |
+          set -euo pipefail
+          case "$APP_STATUS" in
+            running*) ;;
+            *) echo "::error::app status is '$APP_STATUS', not running - this workflow never starts a stopped app."; exit 1 ;;
+          esac
+          HTTP=$(curl -s --max-time 60 -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$UUID/restart")
+          echo "restart -> HTTP $HTTP"
+          case "$HTTP" in 200|201|202) ;; *) echo "::error::restart failed"; exit 1 ;; esac
+
+      - name: Wait for health, then register with the new Inngest account (only if requested)
+        if: ${{ inputs.restart && inputs.sync }}
+        env:
+          FQDN: ${{ steps.app.outputs.fqdn }}
+        run: |
+          set -euo pipefail
+          OK=0
+          for i in $(seq 1 30); do
+            H=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" "$FQDN/health" || true)
+            echo "health attempt $i: HTTP $H"
+            if [ "$H" = "200" ]; then OK=1; break; fi
+            sleep 10
+          done
+          [ "$OK" = "1" ] || { echo "::error::app did not become healthy within 5 minutes"; exit 1; }
+          HTTP=$(curl -s --max-time 30 -o /tmp/sync.json -w "%{http_code}" -X PUT \
+            -H "Content-Type: application/json" "$FQDN/api/inngest")
+          echo "Inngest sync (PUT /api/inngest) -> HTTP $HTTP"
+          head -c 300 /tmp/sync.json; echo
+          case "$HTTP" in 200|201) ;; *) echo "::error::sync failed - check the keys and the target environment in Inngest"; exit 1 ;; esac
+
+      - name: Summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          echo "target=$TARGET restart=$DO_RESTART sync=$DO_SYNC job=$JOB_STATUS"
+          if [ "$JOB_STATUS" = "success" ]; then
+            echo "Keys written and verified. Applies on the next (re)start unless restart=true was chosen."
+          else
+            echo "Did NOT complete; the app may hold partial or old keys - re-run after fixing the error."
+          fi
