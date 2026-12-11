@@ -11,10 +11,11 @@ name: Rotate Inngest keys into a Coolify app (founder-run, one target per run)
 #   target = prod               -> ops-hub-prod              INNGEST_SIGNING_KEY + INNGEST_EVENT_KEY
 #
 # Same discipline as the other Coolify provisioning workflows: anchored by app
-# UUID with an fqdn check. Order is POST-new, THEN delete-old-by-uuid (Coolify's
-# POST appends rows), so the app never has zero keys: a failed POST leaves the
-# old keys untouched. A verify step requires exactly one Production-scope row
-# per key matching the new value (digest only).
+# UUID with an fqdn check. Existing rows are UPDATED IN PLACE (Coolify refuses
+# a second row for the same key with HTTP 409), so nothing is deleted: the app
+# is never without a key and a failed update leaves the old value. A verify step
+# requires exactly one Production-scope row per key matching the new value
+# (digest only).
 #
 # Changing env vars does NOT apply to a running container. `restart` (default
 # false) restarts the target so it picks the keys up, waits for the Coolify
@@ -104,6 +105,13 @@ jobs:
             echo "::add-mask::$NEW_SIGNING_KEY"
             case "$NEW_SIGNING_KEY" in *[[:space:]]*) echo "::error::INNGEST_NEW_SIGNING_KEY contains whitespace"; exit 1 ;; esac
             case "$NEW_SIGNING_KEY" in signkey-*) ;; *) echo "::error::INNGEST_NEW_SIGNING_KEY does not start with signkey- (wrong value saved?)"; exit 1 ;; esac
+            # Shape only (length and characters), never the value: Inngest signing keys are
+            # signkey-<env>-<hex>. A truncated or altered paste passes the prefix check but is
+            # rejected by Inngest with "signing key is invalid".
+            SK_TAIL="${NEW_SIGNING_KEY##*-}"
+            echo "Signing key shape: total length=${#NEW_SIGNING_KEY}, hex-part length=${#SK_TAIL}"
+            case "$SK_TAIL" in *[!0-9a-fA-F]*) echo "::error::INNGEST_NEW_SIGNING_KEY has non-hex characters after the last dash (altered or truncated paste?)"; exit 1 ;; esac
+            [ "${#SK_TAIL}" -ge 32 ] || { echo "::error::INNGEST_NEW_SIGNING_KEY hex part is only ${#SK_TAIL} characters (truncated paste?)"; exit 1; }
           fi
           if [ "$TARGET" = "prod" ] && [ "$CONFIRM" != "rotate-inngest-keys-on-ops-hub-prod" ]; then
             echo "::error::target=prod requires the exact confirmation phrase, typed by the founder."; exit 1
@@ -139,25 +147,7 @@ jobs:
           esac
           { echo "uuid=$UUID"; echo "keys=$KEYS"; echo "fqdn=$FQDN"; } >> "$GITHUB_OUTPUT"
 
-      - name: Record the existing key rows (so only those are removed after the new ones are in)
-        env:
-          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
-          UUID: ${{ steps.app.outputs.uuid }}
-          KEYS: ${{ steps.app.outputs.keys }}
-        run: |
-          set -euo pipefail
-          HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN" \
-            -H "Accept: application/json" "$COOLIFY_BASE/applications/$UUID/envs")
-          [ "$HTTP" = "200" ] || { echo "::error::GET envs -> HTTP $HTTP; nothing changed"; exit 1; }
-          jq -e 'type == "array"' /tmp/envs.json > /dev/null || { echo "::error::envs response is not a list; nothing changed"; exit 1; }
-          : > /tmp/old_uuids.txt
-          for KEY in $KEYS; do
-            N=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/envs.json)
-            echo "Existing $KEY rows: $N"
-            jq -r --arg k "$KEY" '.[] | select(.key == $k) | .uuid' /tmp/envs.json >> /tmp/old_uuids.txt
-          done
-
-      - name: Add the new keys (values never printed; old keys stay until these are in)
+      - name: Update the existing key rows in place (values never printed; failure leaves the old keys)
         env:
           TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
           NEW_SIGNING_KEY: ${{ secrets.INNGEST_NEW_SIGNING_KEY }}
@@ -166,33 +156,34 @@ jobs:
           KEYS: ${{ steps.app.outputs.keys }}
         run: |
           set -euo pipefail
+          # Coolify refuses a second row for the same key (HTTP 409), so each
+          # existing row is UPDATED in place (PATCH by key + scope). No row is ever
+          # deleted: the app is never without a key, and no duplicate can appear.
+          HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" -H "Authorization: Bearer $TOKEN"             -H "Accept: application/json" "$COOLIFY_BASE/applications/$UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::GET envs -> HTTP $HTTP; nothing changed"; exit 1; }
+          jq -e 'type == "array"' /tmp/envs.json > /dev/null || { echo "::error::envs response is not a list; nothing changed"; exit 1; }
           for KEY in $KEYS; do
             case "$KEY" in
               INNGEST_SIGNING_KEY) VAL="$NEW_SIGNING_KEY" ;;
               INNGEST_EVENT_KEY) VAL="$NEW_EVENT_KEY" ;;
               *) echo "::error::unexpected key $KEY"; exit 1 ;;
             esac
-            HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
-              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json" \
-              "$COOLIFY_BASE/applications/$UUID/envs" \
-              -d "$(jq -n --arg k "$KEY" --arg v "$VAL" '{key:$k,value:$v}')")
-            echo "POST $KEY -> HTTP $HTTP"
-            case "$HTTP" in 200|201) ;; *) echo "::error::failed to add $KEY (HTTP $HTTP); old keys are untouched"; exit 1 ;; esac
+            ROWS=$(jq -r --arg k "$KEY" '[.[] | select(.key == $k)] | length' /tmp/envs.json)
+            echo "Existing $KEY rows: $ROWS"
+            if [ "$ROWS" = "0" ]; then
+              HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X POST                 -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json"                 "$COOLIFY_BASE/applications/$UUID/envs"                 -d "$(jq -n --arg k "$KEY" --arg v "$VAL" '{key:$k,value:$v}')")
+              echo "POST (new) $KEY -> HTTP $HTTP"
+              case "$HTTP" in 200|201) ;; *) echo "::error::failed to add $KEY (HTTP $HTTP)"; exit 1 ;; esac
+              continue
+            fi
+            for PREVIEW in false true; do
+              N=$(jq -r --arg k "$KEY" --argjson p "$PREVIEW" '[.[] | select(.key == $k and .is_preview == $p)] | length' /tmp/envs.json)
+              [ "$N" != "0" ] || continue
+              HTTP=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X PATCH                 -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: application/json"                 "$COOLIFY_BASE/applications/$UUID/envs"                 -d "$(jq -n --arg k "$KEY" --arg v "$VAL" --argjson p "$PREVIEW" '{key:$k,value:$v,is_preview:$p}')")
+              echo "PATCH $KEY (is_preview=$PREVIEW) -> HTTP $HTTP"
+              case "$HTTP" in 200|201) ;; *) echo "::error::failed to update $KEY (is_preview=$PREVIEW, HTTP $HTTP); the existing value is unchanged"; exit 1 ;; esac
+            done
           done
-
-      - name: Remove the old key rows (by the uuids recorded earlier; fails closed)
-        env:
-          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
-          UUID: ${{ steps.app.outputs.uuid }}
-        run: |
-          set -euo pipefail
-          while read -r eu; do
-            [ -n "$eu" ] || continue
-            DEL=$(curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X DELETE \
-              -H "Authorization: Bearer $TOKEN" "$COOLIFY_BASE/applications/$UUID/envs/$eu")
-            echo "  DELETE old row $eu -> HTTP $DEL"
-            case "$DEL" in 200|204) ;; *) echo "::error::failed to delete old row $eu (HTTP $DEL); the app now has BOTH old and new rows - re-run to clean up"; exit 1 ;; esac
-          done < /tmp/old_uuids.txt
 
       - name: Verify exactly one Production-scope row per key matching the new value (digests only)
         env:
