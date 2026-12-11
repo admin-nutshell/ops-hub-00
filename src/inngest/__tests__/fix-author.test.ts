@@ -1,3 +1,4 @@
+import { parsePatch, applyPatch } from "diff";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeClient, makePool } from "./helpers";
 
@@ -41,7 +42,7 @@ import { mintInstallationToken } from "../../github/appAuth";
 import {
   authorFixForFinding,
   authorPatch,
-  extractDiff,
+  buildDiffFromEdits,
   getPool,
   _resetPool,
   type AuthorFixResult,
@@ -80,14 +81,13 @@ const CONNECTION_ROW = {
 const CURRENT_FILE_CONTENT =
   '{\n  "name": "web-app-tns-06",\n  "dependencies": {\n    "js-yaml": "3.13.0"\n  }\n}\n';
 
-const VALID_DIFF = [
-  "diff --git a/package.json b/package.json",
-  "index 111..222 100644",
-  "--- a/package.json",
-  "+++ b/package.json",
-  '-  "js-yaml": "3.13.0",',
-  '+  "js-yaml": "3.14.1",',
-].join("\n");
+// What the model now returns: JSON edits (not a diff), and the diff the code
+// derives from them against CURRENT_FILE_CONTENT (computed, never hand-written,
+// so these tests cannot drift from the real builder).
+const VALID_EDITS = JSON.stringify({
+  edits: [{ find: '"js-yaml": "3.13.0"', replace: '"js-yaml": "3.14.1"' }],
+});
+const VALID_DIFF = buildDiffFromEdits("package.json", CURRENT_FILE_CONTENT, VALID_EDITS) as string;
 
 // The fetch transaction is a cheap PRE-CHECK only (see authorFixForFinding's
 // own doc comment) — it exists to skip the LLM call in the common case, not
@@ -251,25 +251,129 @@ function dispatchFailed(status = 422, text = "Unexpected inputs") {
   return { status, text: async () => text };
 }
 
-describe("extractDiff", () => {
-  it("accepts a real unified diff", () => {
-    expect(extractDiff(VALID_DIFF)).toBe(VALID_DIFF);
+describe("buildDiffFromEdits", () => {
+  const P = "package.json";
+
+  it("builds a unified diff that applies cleanly to the exact file content", () => {
+    expect(VALID_DIFF).toContain("diff --git a/package.json b/package.json");
+    expect(VALID_DIFF).toContain("--- a/package.json");
+    expect(VALID_DIFF).toContain("+++ b/package.json");
+    expect(VALID_DIFF).toContain('-    "js-yaml": "3.13.0"');
+    expect(VALID_DIFF).toContain('+    "js-yaml": "3.14.1"');
+    expect(VALID_DIFF).not.toMatch(/^=+$/m);
+    const parsed = parsePatch(VALID_DIFF);
+    expect(parsed).toHaveLength(1);
+    expect(applyPatch(CURRENT_FILE_CONTENT, parsed[0])).toBe(
+      CURRENT_FILE_CONTENT.replace("3.13.0", "3.14.1")
+    );
   });
 
-  it("strips a markdown fence around a real diff", () => {
-    expect(extractDiff("```diff\n" + VALID_DIFF + "\n```")).toBe(VALID_DIFF);
+  it("strips a markdown fence around the JSON", () => {
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "```json\n" + VALID_EDITS + "\n```")).toBe(
+      VALID_DIFF
+    );
   });
 
-  it("returns null for the NO_FIX_AVAILABLE sentinel", () => {
-    expect(extractDiff("NO_FIX_AVAILABLE")).toBeNull();
+  it("returns null for the NO_FIX_AVAILABLE sentinel, empty output, prose and a raw diff", () => {
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "NO_FIX_AVAILABLE")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "   ")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "Sure, bump the version.")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "diff --git a/x b/x\n--- a/x")).toBeNull();
   });
 
-  it("returns null for output that isn't a diff at all", () => {
-    expect(extractDiff("Sure, here is what I'd do: bump the version.")).toBeNull();
+  it("rejects a find that is absent from the file", () => {
+    const raw = JSON.stringify({ edits: [{ find: '"js-yaml": "9.9.9"', replace: "x" }] });
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, raw)).toBeNull();
   });
 
-  it("returns null for empty output", () => {
-    expect(extractDiff("   ")).toBeNull();
+  it("rejects a find that occurs more than once (ambiguous)", () => {
+    const raw = JSON.stringify({ edits: [{ find: '"', replace: "'" }] });
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, raw)).toBeNull();
+  });
+
+  it("rejects malformed shapes: not JSON, no edits, empty find, non-string fields, too many edits", () => {
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "{not json")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":[]}')).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":{"find":"a"}}')).toBeNull();
+    expect(
+      buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":[{"find":"","replace":"x"}]}')
+    ).toBeNull();
+    expect(
+      buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":[{"find":1,"replace":"x"}]}')
+    ).toBeNull();
+    const many = JSON.stringify({
+      edits: Array.from({ length: 11 }, () => ({ find: "name", replace: "name" })),
+    });
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, many)).toBeNull();
+  });
+
+  it("rejects a path containing control characters (no forged diff header sections)", () => {
+    const evilPath = "dir/x" + String.fromCharCode(10) + "--- a/.github/workflows/e.yml";
+    expect(buildDiffFromEdits(evilPath, CURRENT_FILE_CONTENT, VALID_EDITS)).toBeNull();
+  });
+
+  it("returns null when the generated diff exceeds the size cap (huge single-line file)", () => {
+    const hugeLine = "x".repeat(50_000);
+    const raw = JSON.stringify({ edits: [{ find: "xxxxxxxxxx", replace: "yyyyyyyyyy" }] });
+    // find occurs many times -> ambiguous; use a unique marker instead
+    const content = "AAA_UNIQUE_" + hugeLine + "_END";
+    const rawUnique = JSON.stringify({ edits: [{ find: "AAA_UNIQUE_", replace: "BBB_UNIQUE_" }] });
+    expect(buildDiffFromEdits("min.js", content, raw)).toBeNull();
+    expect(buildDiffFromEdits("min.js", content, rawUnique)).toBeNull();
+  });
+
+  it("keeps diff-header-looking text in a replace as plain content of one file section", () => {
+    const content = "alpha" + String.fromCharCode(10);
+    const nl = String.fromCharCode(10);
+    const raw = JSON.stringify({
+      edits: [
+        {
+          find: "alpha",
+          replace: [
+            "--- a/.github/workflows/evil.yml",
+            "+++ b/.github/workflows/evil.yml",
+            "@@ -1 +1 @@",
+            "new file mode 120000",
+          ].join(nl),
+        },
+      ],
+    });
+    const diff = buildDiffFromEdits("src/x.js", content, raw) as string;
+    const parsed = parsePatch(diff);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].newFileName).toBe("b/src/x.js");
+    expect(parsed[0].hunks).toHaveLength(1);
+  });
+
+  it("rejects null, array and prototype-pollution-shaped JSON", () => {
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "null")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "[]")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":[null]}')).toBeNull();
+    expect(
+      buildDiffFromEdits(
+        P,
+        CURRENT_FILE_CONTENT,
+        '{"__proto__":{"edits":[{"find":"name","replace":"x"}]}}'
+      )
+    ).toBeNull();
+  });
+
+  it("returns null when the edits change nothing", () => {
+    const raw = JSON.stringify({ edits: [{ find: "name", replace: "name" }] });
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, raw)).toBeNull();
+  });
+
+  it("applies several edits in order and handles replacement text containing $ patterns literally", () => {
+    const content = "const a = 1;\nconst b = 2;\n";
+    const raw = JSON.stringify({
+      edits: [
+        { find: "const a = 1;", replace: "const a = '$&';" },
+        { find: "const b = 2;", replace: "const b = 3;" },
+      ],
+    });
+    const diff = buildDiffFromEdits("src/x.js", content, raw) as string;
+    expect(diff).toContain("+const a = '$&';");
+    expect(applyPatch(content, parsePatch(diff)[0])).toBe("const a = '$&';\nconst b = 3;\n");
   });
 });
 
@@ -284,7 +388,7 @@ describe("authorPatch", () => {
   it("extracts the diff from a normal (non-truncated) response", async () => {
     vi.stubEnv("LITELLM_URL", "http://litellm-test:4000");
     vi.stubEnv("LITELLM_MASTER_KEY", "test-key");
-    mockSequentialFetch(llmResponse(VALID_DIFF));
+    mockSequentialFetch(llmResponse(VALID_EDITS));
 
     const result = await authorPatch(FINDING_ROW, "triage-model", TARGET_FILE);
     expect(result.diff).toBe(VALID_DIFF);
@@ -293,7 +397,7 @@ describe("authorPatch", () => {
   it("embeds the target file's real path and RAW (unescaped) content in the request sent to LiteLLM", async () => {
     vi.stubEnv("LITELLM_URL", "http://litellm-test:4000");
     vi.stubEnv("LITELLM_MASTER_KEY", "test-key");
-    const fetchMock = mockSequentialFetch(llmResponse(VALID_DIFF));
+    const fetchMock = mockSequentialFetch(llmResponse(VALID_EDITS));
 
     await authorPatch(FINDING_ROW, "triage-model", TARGET_FILE);
 
@@ -316,7 +420,7 @@ describe("authorPatch", () => {
   it("never escapes the target file's own content, and wraps it in an unpredictable per-call boundary a fake closing marker can't forge", async () => {
     vi.stubEnv("LITELLM_URL", "http://litellm-test:4000");
     vi.stubEnv("LITELLM_MASTER_KEY", "test-key");
-    const fetchMock1 = mockSequentialFetch(llmResponse(VALID_DIFF));
+    const fetchMock1 = mockSequentialFetch(llmResponse(VALID_EDITS));
     // Real TS/JSX content routinely contains '<'/'>'/'&&' — plus a naive
     // injection attempt trying to forge a plausible-looking (but WRONG,
     // since it can't predict the real random boundary) closing marker.
@@ -348,7 +452,7 @@ describe("authorPatch", () => {
 
     // Two separate calls get two DIFFERENT boundary tokens — not a static,
     // guessable string an attacker could pre-compute.
-    const fetchMock2 = mockSequentialFetch(llmResponse(VALID_DIFF));
+    const fetchMock2 = mockSequentialFetch(llmResponse(VALID_EDITS));
     await authorPatch(FINDING_ROW, "triage-model", hostileFile);
     const body2 = JSON.parse((fetchMock2.mock.calls[0][1] as { body: string }).body);
     const userMessage2 = body2.messages.find((m: { role: string }) => m.role === "user").content;
@@ -357,10 +461,9 @@ describe("authorPatch", () => {
   });
 
   it("treats finish_reason:'length' as truncated and returns diff:null, even though the partial content still opens like a valid diff", async () => {
-    // The opening lines alone would pass extractDiff's shape check — this is
-    // exactly why the fix checks finish_reason instead of only inferring
-    // truncation from extractDiff's output.
-    const truncated = VALID_DIFF.slice(0, 40);
+    // A cut-off response is explicitly rejected via finish_reason, not only by
+    // failing to parse.
+    const truncated = VALID_EDITS.slice(0, 30);
     vi.stubEnv("LITELLM_URL", "http://litellm-test:4000");
     vi.stubEnv("LITELLM_MASTER_KEY", "test-key");
     mockSequentialFetch(llmResponseTruncated(truncated));
@@ -440,7 +543,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
@@ -479,7 +582,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     const fetchMock = mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
@@ -507,7 +610,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchFailed(422, "Unexpected inputs provided")
     );
 
@@ -532,7 +635,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     const fn = vi.fn();
     fn.mockResolvedValueOnce(githubContentsResponse(CURRENT_FILE_CONTENT));
-    fn.mockResolvedValueOnce(llmResponse(VALID_DIFF));
+    fn.mockResolvedValueOnce(llmResponse(VALID_EDITS));
     fn.mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"));
     vi.stubGlobal("fetch", fn);
 
@@ -560,7 +663,7 @@ describe("authorFixForFinding", () => {
     const writeClient = makeClient(writeTxnAuthored({ advanceState: true }));
     const dispatchClient = makeClient(dispatchOutcomeTxn());
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
-    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_DIFF));
+    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_EDITS));
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
     assertAuthored(result);
@@ -602,7 +705,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient);
     const fetchMock = mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponseTruncated(VALID_DIFF.slice(0, 40))
+      llmResponseTruncated(VALID_EDITS.slice(0, 30))
     );
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
@@ -627,7 +730,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
@@ -644,7 +747,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
@@ -700,7 +803,7 @@ describe("authorFixForFinding", () => {
     const fetchClient = makeClient(fetchTxn({}));
     const writeClient = makeClient(writeTxnRolledBackOnLockedState("dismissed"));
     const pool = poolSequence(fetchClient, writeClient);
-    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_DIFF));
+    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_EDITS));
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
 
@@ -713,7 +816,7 @@ describe("authorFixForFinding", () => {
     const fetchClient = makeClient(fetchTxn({}));
     const writeClient = makeClient(writeTxnRolledBackOnLockedState(null));
     const pool = poolSequence(fetchClient, writeClient);
-    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_DIFF));
+    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_EDITS));
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
 
@@ -725,7 +828,7 @@ describe("authorFixForFinding", () => {
     const fetchClient = makeClient(fetchTxn({}));
     const writeClient = makeClient(writeTxnRolledBackOnRaceAttempt({ id: "attempt-winner" }));
     const pool = poolSequence(fetchClient, writeClient);
-    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_DIFF));
+    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_EDITS));
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
 
@@ -741,7 +844,7 @@ describe("authorFixForFinding", () => {
     const fetchClient = makeClient(fetchTxn({}));
     const writeClient = makeClient(writeTxnRolledBackOnMissingConnection());
     const pool = poolSequence(fetchClient, writeClient);
-    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_DIFF));
+    mockSequentialFetch(githubContentsResponse(CURRENT_FILE_CONTENT), llmResponse(VALID_EDITS));
 
     const result = await authorFixForFinding(pool, "prod-1", "finding-1");
 
@@ -757,7 +860,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
@@ -912,7 +1015,7 @@ describe("authorFixForFinding", () => {
     const pool = poolSequence(fetchClient, writeClient, dispatchClient);
     const fetchMock = mockSequentialFetch(
       githubContentsResponse(CURRENT_FILE_CONTENT),
-      llmResponse(VALID_DIFF),
+      llmResponse(VALID_EDITS),
       dispatchOk()
     );
 
