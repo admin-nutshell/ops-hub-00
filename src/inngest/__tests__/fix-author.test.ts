@@ -307,6 +307,57 @@ describe("buildDiffFromEdits", () => {
     expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, many)).toBeNull();
   });
 
+  it("rejects a path containing control characters (no forged diff header sections)", () => {
+    const evilPath = "dir/x" + String.fromCharCode(10) + "--- a/.github/workflows/e.yml";
+    expect(buildDiffFromEdits(evilPath, CURRENT_FILE_CONTENT, VALID_EDITS)).toBeNull();
+  });
+
+  it("returns null when the generated diff exceeds the size cap (huge single-line file)", () => {
+    const hugeLine = "x".repeat(50_000);
+    const raw = JSON.stringify({ edits: [{ find: "xxxxxxxxxx", replace: "yyyyyyyyyy" }] });
+    // find occurs many times -> ambiguous; use a unique marker instead
+    const content = "AAA_UNIQUE_" + hugeLine + "_END";
+    const rawUnique = JSON.stringify({ edits: [{ find: "AAA_UNIQUE_", replace: "BBB_UNIQUE_" }] });
+    expect(buildDiffFromEdits("min.js", content, raw)).toBeNull();
+    expect(buildDiffFromEdits("min.js", content, rawUnique)).toBeNull();
+  });
+
+  it("keeps diff-header-looking text in a replace as plain content of one file section", () => {
+    const content = "alpha" + String.fromCharCode(10);
+    const nl = String.fromCharCode(10);
+    const raw = JSON.stringify({
+      edits: [
+        {
+          find: "alpha",
+          replace: [
+            "--- a/.github/workflows/evil.yml",
+            "+++ b/.github/workflows/evil.yml",
+            "@@ -1 +1 @@",
+            "new file mode 120000",
+          ].join(nl),
+        },
+      ],
+    });
+    const diff = buildDiffFromEdits("src/x.js", content, raw) as string;
+    const parsed = parsePatch(diff);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].newFileName).toBe("b/src/x.js");
+    expect(parsed[0].hunks).toHaveLength(1);
+  });
+
+  it("rejects null, array and prototype-pollution-shaped JSON", () => {
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "null")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, "[]")).toBeNull();
+    expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, '{"edits":[null]}')).toBeNull();
+    expect(
+      buildDiffFromEdits(
+        P,
+        CURRENT_FILE_CONTENT,
+        '{"__proto__":{"edits":[{"find":"name","replace":"x"}]}}'
+      )
+    ).toBeNull();
+  });
+
   it("returns null when the edits change nothing", () => {
     const raw = JSON.stringify({ edits: [{ find: "name", replace: "name" }] });
     expect(buildDiffFromEdits(P, CURRENT_FILE_CONTENT, raw)).toBeNull();
