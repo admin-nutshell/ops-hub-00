@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { Pool } from "pg";
 import { inngest } from "./client";
 import { createLazyPool } from "./utils";
+import { structuredPatch, formatPatch } from "diff";
 import { langfuse } from "../langfuse";
 import { resolveLitellmTarget } from "./ticket-triage";
 import { resolveAgentModelRouting } from "./agent-model-routing";
@@ -372,20 +373,56 @@ async function fetchTargetFileContent(
   return decoded;
 }
 
-// Strip an optional markdown fence, then require the result to look like a
-// real unified diff (starts "diff --git " or "--- ") before trusting it as
-// one — a model ignoring the "no fences/no commentary" instruction must not
-// silently produce a garbage diff_ref downstream. Returns null for both the
-// explicit "no fix" sentinel and anything that doesn't look like a diff.
-export function extractDiff(raw: string): string | null {
+// The model does NOT write a unified diff. Live runs (2026-07 pilot repo and
+// 2026-12-10 demo repo) showed models cannot reliably get a diff's hunk-header
+// line counts right even when shown the exact file, so `patch` rejected every
+// attempt ("unexpectedly ends in middle of line"). Instead the model names
+// exact text to FIND (which must occur exactly once in the file it was shown)
+// and the text to REPLACE it with, as JSON; this function applies those edits
+// to the real current content and generates the unified diff mechanically with
+// the same `diff` library draft-pr.ts uses to parse/apply it.
+//
+// Fails closed: anything that is not a well-formed edit list whose every
+// `find` matches exactly once at application time resolves to null (same path
+// as the NO_FIX_AVAILABLE sentinel: no sandbox dispatch). Model output is
+// untrusted: it is only ever used as data here, never executed or interpolated
+// into a shell, and `path` was already validated by isUnsafeTargetPath.
+const MAX_EDITS = 10;
+
+export function buildDiffFromEdits(path: string, content: string, raw: string): string | null {
   const cleaned = raw
     .trim()
-    .replace(/^```(?:diff|patch)?\n?/, "")
+    .replace(/^```(?:json)?\n?/, "")
     .replace(/\n?```$/, "")
     .trim();
   if (cleaned === "" || cleaned === NO_FIX_SENTINEL) return null;
-  if (!/^diff --git /.test(cleaned) && !/^--- /.test(cleaned)) return null;
-  return cleaned;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  const edits = (parsed as { edits?: unknown } | null)?.edits;
+  if (!Array.isArray(edits) || edits.length === 0 || edits.length > MAX_EDITS) return null;
+
+  let updated = content;
+  for (const edit of edits) {
+    const find = (edit as { find?: unknown } | null)?.find;
+    const replace = (edit as { replace?: unknown } | null)?.replace;
+    if (typeof find !== "string" || typeof replace !== "string" || find === "") return null;
+    const first = updated.indexOf(find);
+    if (first === -1 || updated.indexOf(find, first + 1) !== -1) return null;
+    updated = updated.slice(0, first) + replace + updated.slice(first + find.length);
+  }
+  if (updated === content) return null;
+
+  const patch = structuredPatch(`a/${path}`, `b/${path}`, content, updated, "", "", {
+    context: 3,
+  });
+  // formatPatch emits a "====" separator line after the (absent) Index line.
+  const body = formatPatch(patch).replace(/^=+\n/m, "");
+  return `diff --git a/${path} b/${path}\n${body}`;
 }
 
 // Raised from an original 1500 (PR #575) after real truncated-response
@@ -437,16 +474,18 @@ export async function authorPatch(
           content: [
             "You are a security-fix-authoring agent for a Node.js/TypeScript repository.",
             "You will be given one vulnerability or bug finding AND the CURRENT, EXACT content",
-            "of the one file you must patch. Produce the SMALLEST unified diff patch that",
-            "resolves the finding — typically a package.json dependency version bump, or a",
-            "minimal source change for a code-scanning alert.",
+            "of the one file you must patch. Propose the SMALLEST change that resolves the",
+            "finding — typically a package.json dependency version bump, or a minimal source",
+            "change for a code-scanning alert (for example replacing a shell-string command",
+            "with an argument-array call).",
             "",
-            "Your diff's hunk header line numbers and every context/removed line MUST exactly",
-            "match the target file content given below, character for character — do not guess",
-            "at line numbers, formatting, or current values. Only ever patch the one file shown.",
-            "",
-            `Respond ONLY with a valid unified diff (git diff format, starting with "diff --git").`,
-            "No markdown code fences, no explanation, no commentary before or after the diff.",
+            "You do NOT write a diff. Respond ONLY with JSON of exactly this shape:",
+            `{"edits":[{"find":"<exact text from the file>","replace":"<replacement text>"}]}`,
+            'Each "find" value must be copied character for character from the file content',
+            "below (including indentation and punctuation), must occur EXACTLY ONCE in the file,",
+            "and should span as few lines as possible. Use at most a few edits. Escape the",
+            "JSON properly (a backslash followed by n for newlines, a backslash followed by a double quote for quotes). Only ever change the one file shown.",
+            "No markdown code fences, no explanation, no commentary before or after the JSON.",
             `If you cannot determine a safe, minimal fix from the information given, respond`,
             `with exactly: ${NO_FIX_SENTINEL}`,
             "",
@@ -492,17 +531,15 @@ export async function authorPatch(
   // finish_reason "length" means the API cut the response off at
   // max_tokens — the diff is DEFINITELY incomplete, not just possibly
   // malformed. Treat identically to NO_FIX_AVAILABLE (diff: null, no sandbox
-  // dispatch) rather than pass a guaranteed-truncated diff through
-  // extractDiff, which only checks the OPENING shape and would happily wave
-  // a cut-off diff through — wasting a full sandbox dispatch on an attempt
-  // that cannot possibly apply cleanly (confirmed against real output: this
-  // is exactly what happened on 3 of the first 4 live attempts, all against
-  // package-lock.json, before this check existed).
+  // dispatch) — a cut-off response cannot be a complete edit list (and
+  // before edits replaced diffs, a truncated diff wasted a full sandbox
+  // dispatch: it happened on 3 of the first 4 live attempts, all against
+  // package-lock.json).
   if (json.choices?.[0]?.finish_reason === "length") {
     return { raw, diff: null };
   }
 
-  return { raw, diff: extractDiff(raw) };
+  return { raw, diff: buildDiffFromEdits(targetFile.path, targetFile.content, raw) };
 }
 
 // Trigger s3-fix-sandbox.yml's workflow_dispatch event using
