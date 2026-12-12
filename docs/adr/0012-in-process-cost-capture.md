@@ -47,6 +47,10 @@
 
 PR 1: read-only probe of (1) and (2) via a one-off workflow. PR 2: capture code + tests + dual-write alongside the (disabled) sync. PR 3: monitor assertion swap, manual run, re-enable schedule. PR 4: delete `agent-cost-sync`. Each PR independently security-reviewed; none touches a prompt, so the eval gate is unaffected.
 
+## Known under-count (accepted by Security Lead, PR 2 review 2026-12-12)
+
+PR 2 records cost only for the completion whose result is USED. A call that was paid for but whose output is then rejected (empty draft in `ticket-respond`, parse failure or PII rejection in `kb-learn`, a failed primary before a successful fallback) is not recorded, so totals under-count slightly; it never mis-attributes. Closing it means recording each completion before content validation can throw, one row per call under the same rules (own connection, own transaction, never rethrows, strict header parse). Tracked as a follow-up (CodeRabbit findings on PR #629); not a blocker for PR 3.
+
 ## Consequences
 
 Cost data becomes synchronous and exact per call; ~720 executions/month saved; the monitor stops depending on LangFuse. Cost: a small write on each LLM call path, and the dashboard's historical cost series has a gap from 2026-11-16 until C ships (backfill from LiteLLM spend logs is possible if its retention allows; not promised).

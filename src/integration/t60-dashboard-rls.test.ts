@@ -295,9 +295,14 @@ describe.skipIf(!hasLogin)("T-60 dashboard RLS / tenant-scoping (live, login-rol
             await c.query("SELECT set_config('app.current_tenant', $1, true)", [T()]);
             await c.query("SELECT set_config('app.current_project', $1, true)", [P()]);
             // Row claims a DIFFERENT tenant than the GUC → agent_cost_events_write rejects.
+            // RLS-specific only: a bare "violates" would also match the tenant foreign key
+            // (the random UUID is not a real tenant), proving nothing about WITH CHECK.
             await expect(
               c.query(insertSql, [P(), randomUUID(), `${RUN_TAG}-mismatch`])
-            ).rejects.toThrow(/row-level security|violates/i);
+            ).rejects.toMatchObject({
+              code: "42501",
+              message: expect.stringMatching(/row-level security/i),
+            });
           } finally {
             await c.query("ROLLBACK");
             c.release();
