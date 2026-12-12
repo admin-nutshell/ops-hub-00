@@ -1,0 +1,52 @@
+# ADR-0012 — Capture AI cost in-process (replace the LangFuse polling cost sync and the monitor's LangFuse check)
+
+- **Status:** Proposed (Tech Lead draft, 2026-12-12). Needs an independent Security Lead review before build, and one live verification (see Open questions).
+- **Date:** 2026-12-12
+- **Author:** Tech Lead
+- **Deciders:** Founder (direction: "go ahead", 2026-12-12); Security Lead (review); Data Engineer (cost accounting, `agent_cost_events`); Production Manager (monitor T-98).
+- **Related:** FQ-83; `src/inngest/agent-cost-sync.ts`; `.github/workflows/monitor-e2e-pipeline.yml` ("Assert a LangFuse trace exists"); T-58 (`agent_cost_events`); ADR-0007 (eval gate, unaffected); ADR-0010 (SC7).
+
+## Context (verified 2026-12-12)
+
+- LangFuse Cloud removed `GET /api/public/traces` on **2026-11-16** (HTTP 410, reconfirmed by a one-off read-only probe on 2026-12-12). `agent-cost-sync` (hourly) and the T-98 monitor's trace assertion both read it. Result: `agent_cost_events` has not updated since mid-November, and the monitor cannot pass, so it was disabled again on 2026-12-12 to avoid a false customer-facing incident (it would open a status-page incident after two consecutive failures).
+- The replacement `GET /api/public/v2/observations` authenticates with the same Basic keys (HTTP 200), but in the probe it returned **no `ticket-triage` / `ticket-respond` observations at all** (not even for the monitor's own successful test ticket), and recent-window results were inconsistent with the Metrics API's hourly counts. Per-trace tenant/ticket metadata could not be confirmed. A port would risk silently wrong cost rows or a false "pipeline broken" alarm.
+- Every cost-bearing call already goes through our own code with the tenant, project and ticket in hand (`ticket-triage.ts` attaches `{ticket_id, project_id, tenant_id}` to the LangFuse trace), and through LiteLLM, which computes the per-request cost itself.
+- The poller design costs ~720 Inngest executions a month and adds a second moving part (LangFuse's API) whose contract just changed under us.
+
+## Options
+
+| Option | Verdict |
+|---|---|
+| A. Port the sync to LangFuse v2 observations | Rejected for now: the data we need was not returned; high risk of silent wrong numbers; still a polling job and a vendor API we do not control. |
+| B. Read per-trace cost from LangFuse Metrics API v2 | Rejected: grouping by trace is documented as high-cardinality/top-N only, and tenant/ticket metadata is not a documented dimension. |
+| **C. Record cost at call time from LiteLLM's own per-request cost, write `agent_cost_events` synchronously** | **Recommended.** No polling job, no LangFuse dependency for cost, exact tenant/project/ticket scope already in hand, fewer Inngest executions. |
+| D. Read LiteLLM's spend-log API on a schedule | Fallback only if C's per-request cost is unavailable. Needs an admin-scope credential in the app (the app already holds `LITELLM_MASTER_KEY`, which is itself a standing concern, not widened by this ADR). |
+
+## Decision (proposed)
+
+1. After each LiteLLM completion in `ticket-triage`, `ticket-respond` and `kb-learn` (and later `fix-author`), read the per-request cost LiteLLM returns for that call (expected: the `x-litellm-response-cost` response header; fall back to computing from `usage` + the model's registered price only if absent) and insert one `agent_cost_events` row inside the same tenant-scoped transaction pattern the existing code uses (`set_config('app.current_tenant', ...)`, `app.current_project`). `langfuse_trace_id` stays populated when a trace exists, so existing views keep working; the unique key becomes the LiteLLM request id when there is no trace.
+2. Failure to record cost **never fails the ticket pipeline** (best-effort, logged, counted); cost accounting must not become a new outage path.
+3. Remove `agent-cost-sync` (and its Inngest registration) once C is proven; until then keep it disabled by `AGENT_COST_SYNC_ENABLED=false` so it stops spending executions on a known-410 call.
+4. Replace the monitor's "Assert a LangFuse trace exists" step with "assert an `agent_cost_events` row exists for the sentinel ticket created during this run" (the monitor already has database access). Re-enable the T-98 schedule only after a green manual run.
+5. LangFuse tracing itself (observability) is unchanged and out of scope.
+
+## Security and data considerations (for the Security Lead)
+
+- Cost rows carry only ids, a model alias and a decimal cost. No prompt or response content, no ticket text.
+- All writes keep the existing RLS pattern (tenant/project GUC inside a transaction). No new credential. No new service reachable from the app.
+- The header value is treated as untrusted numeric input: parse, bound-check (non-negative, finite, sane ceiling), otherwise record 0 and log.
+- Monitor change reads one row by exact ids; it prints nothing from the row except existence.
+
+## Open questions (must be answered by a live probe before build)
+
+1. Does the production LiteLLM actually return a per-request cost header on our completion calls (version, config)? If not, option D.
+2. What is the stable request id to use as the idempotency key (for retried steps)?
+3. Does LiteLLM's reported cost match LangFuse's historical numbers for the same model closely enough for continuity of the dashboard series?
+
+## Rollout
+
+PR 1: read-only probe of (1) and (2) via a one-off workflow. PR 2: capture code + tests + dual-write alongside the (disabled) sync. PR 3: monitor assertion swap, manual run, re-enable schedule. PR 4: delete `agent-cost-sync`. Each PR independently security-reviewed; none touches a prompt, so the eval gate is unaffected.
+
+## Consequences
+
+Cost data becomes synchronous and exact per call; ~720 executions/month saved; the monitor stops depending on LangFuse. Cost: a small write on each LLM call path, and the dashboard's historical cost series has a gap from 2026-11-16 until C ships (backfill from LiteLLM spend logs is possible if its retention allows; not promised).
