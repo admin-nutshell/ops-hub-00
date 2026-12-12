@@ -116,4 +116,19 @@ jobs:
           print("[F legacy traces] status", c)
           c, body = get("/api/public/projects", None, "G")
           print("[G projects] status", c, "(auth sanity)")
+
+          # --- round 3: recency by hour, last 24h, by traceName ---
+          frm24 = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          q = json.dumps({"view": "observations", "dimensions": [{"field": "traceName"}], "metrics": [{"measure": "count", "aggregation": "count"}], "timeDimension": {"granularity": "hour"}, "fromTimestamp": frm24, "toTimestamp": to})
+          c, body = get("/api/public/v2/metrics", {"query": q}, "H")
+          if c == 200 and isinstance(body, dict):
+              rows = body.get("data", [])
+              print("[H 24h by hour] rows", len(rows))
+              names = sorted({str(r.get("traceName")) for r in rows})
+              print("[H] trace names in last 24h:", names)
+              last = sorted({str(r.get("time_dimension") or r.get("timeDimension") or "") for r in rows})[-3:]
+              print("[H] latest hour buckets:", last)
+          else:
+              print("[H] status", c, body if not isinstance(body, dict) else "")
+          print("[H] now (UTC):", now.strftime("%Y-%m-%dT%H:%M"))
           PYEOF
