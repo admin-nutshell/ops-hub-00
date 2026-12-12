@@ -4,6 +4,19 @@
 
 ---
 
+## FQ-83 — AI cost sync has been broken since 2026-11-16 (LangFuse removed the endpoint it reads)
+
+**Filed:** 2026-12-12
+**Filed by:** Coordinator
+**Needs:** Information (non-blocking; no customer impact)
+**Context:** `agent-cost-sync` (hourly) fails with `LangFuse 410: Removed on 2026-11-16`. It reads `GET /api/public/traces`, which LangFuse Cloud removed. Replacement is `GET /api/public/v2/observations` (steps, not traces; cursor pagination, `fields=core,basic,usage`, per-trace cost = sum of observation `totalCost` grouped by `traceId`) or the v2 Metrics API. Open questions that need a read-only probe of the live account before coding: whether tenant/project metadata is returned per observation, and Basic vs Bearer auth (docs conflict). Cost figures in `agent_cost_events` have not updated since mid-November. The failing job wastes about 70 executions a day (~2k/month of 50k).
+**Options:** A) probe then migrate to v2 observations. B) migrate to the v2 Metrics API. C) pause the job until fixed.
+**Recommendation:** A, as its own PR with a security review; keep the job running meanwhile (cheap).
+**Deadline:** Non-blocking.
+**Notify:** Coordinator.
+
+---
+
 ## FQ-82 — Spam, bounces and auto-replies on helpdesk@ are not handled by ops-hub
 
 **Filed:** 2026-12-10
@@ -25,6 +38,7 @@
 **Filed by:** Coordinator
 **Needs:** Information (tracking; founder-gated steps are called out below)
 **Context:** The Inngest account that owns ops-hub's keys was an `info@inatechshell.ca` login (created June 2026, apparently via Google, not designed for subscription management). On 2026-12-10 it hit 50,021/50,000 Hobby executions and Inngest paused new runs; the `support@` account (GitHub `admin-nutshell` connected) was empty. Founder decided to move to the `support@` account. Root cause of the exhaustion was the cron schedule (~5,700 scheduled runs/day across prod+staging), fixed by PR #614 (~33k/month). Plan: Phase 0 PR #614 (budget) and PR #615 (`rotate-inngest-keys.yml`, Security-Lead-reviewed, merged); Phase 1 founder stores `INNGEST_NEW_SIGNING_KEY` / `INNGEST_NEW_EVENT_KEY` (done); Phase 2 rotate + sync staging; Phase 3 prove with the Fix Demo scan; Phase 4 dashboard event key via `provision-dashboard-inngest-and-product-id.yml`; Phase 5 prod rotation (founder-gated, typed phrase; recommended: a GitHub Environment with the founder as required reviewer); Phase 6 replace `E2E_MONITOR_INNGEST_KEY` with a new named event key, then delete the two apps from the old account. Old account and keys stay untouched until the end (rollback = re-run the workflow with the old values). Also open: confirm the new account's quota reset date; make sure the `support@` login does not depend on Google (the Google Workspace was cancelled; GitHub sign-in works).
+**Progress 2026-12-12:** Staging and the dashboard are on the new account and proven (Scan button -> run appeared). First real draft PR proven on the demo repo (FQ-80 option C; PR closed unmerged, the generated fix was semantically wrong, quality work still open). Crons moved to hourly/30-min (PR #622). **Lesson:** while staging is stopped (auto-stop after every deploy) its scheduled runs fail against a redirect to the TTS login page and still burn quota (~3 executions each with retries); the staging app was archived in Inngest to stop that. When testing staging: start it (founder-typed confirmation), unarchive/re-sync the app; afterwards archive the Inngest app AND stop ops-hub-staging again (a running staging makes the E2E monitor's staging guard skip its scheduled measurements while the job stays green; archiving does not restore that coverage because the guard checks the Coolify container state). **Remaining:** (1) production rotation: founder runs `rotate-inngest-keys.yml` target=prod, restart=true, sync=true, typing `rotate-inngest-keys-on-ops-hub-prod` himself; (2) replace `E2E_MONITOR_INNGEST_KEY`; (3) delete the old account's apps/keys; (4) delete expired PAT `ops-hub-status-dispatch`. New PAT `ops-hub-dispatch` expires 2027-03-31. Mailbox roles: docs/runbooks/mailboxes-and-accounts.md.
 **Options:** n/a (decided).
 **Recommendation:** Proceed phase by phase, one verified step at a time; no production change before staging and the Fix Demo proof pass.
 **Deadline:** Non-blocking (no live customers).
