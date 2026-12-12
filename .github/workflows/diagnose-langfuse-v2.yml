@@ -1,0 +1,91 @@
+name: Diagnose — LangFuse v2 observations API shape (one-off, read-only)
+
+# One-off probe (FQ-83). LangFuse Cloud removed GET /api/public/traces on
+# 2026-11-16. This reads the replacement GET /api/public/v2/observations ONCE,
+# read-only, to learn its real response shape before the cost-sync and the T-98
+# monitor are migrated. This repo's Actions logs are PUBLIC, so the script prints
+# ONLY structure: key names, value TYPES, counts and numeric cost. It never prints
+# metadata/input/output VALUES, ids, tenant or ticket identifiers, or any key.
+# Triggered by its own pull_request (same-repo PRs get secrets) and removed
+# before/at merge; not meant to live on main.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/diagnose-langfuse-v2.yml"
+
+permissions: {}
+
+concurrency:
+  group: diagnose-langfuse-v2
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+    steps:
+      - name: Probe v2 observations (shape only)
+        run: |
+          python3 - <<'PYEOF'
+          import base64, json, os, sys, urllib.request, urllib.error, urllib.parse
+          from datetime import datetime, timedelta, timezone
+
+          pk = os.environ.get("LANGFUSE_PUBLIC_KEY", "")
+          sk = os.environ.get("LANGFUSE_SECRET_KEY", "")
+          if not pk or not sk:
+              print("::error::LangFuse secrets not available to this run"); sys.exit(1)
+          base = "https://us.cloud.langfuse.com"
+          now = datetime.now(timezone.utc)
+          frm = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          to = now.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          basic = base64.b64encode(f"{pk}:{sk}".encode()).decode()
+
+          def tname(v):
+              return type(v).__name__
+
+          def call(params, label):
+              url = f"{base}/api/public/v2/observations?{urllib.parse.urlencode(params)}"
+              req = urllib.request.Request(url, headers={"Authorization": f"Basic {basic}"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      code, body = r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  txt = e.read().decode()[:160].replace(pk, "***").replace(sk, "***")
+                  print(f"[{label}] HTTP {e.code} (auth scheme Basic) body-prefix: {txt}")
+                  return None
+              except Exception as e:
+                  print(f"[{label}] request failed: {type(e).__name__}"); return None
+              print(f"[{label}] HTTP {code}; top-level keys: {sorted(body.keys())}")
+              meta = body.get("meta")
+              if isinstance(meta, dict):
+                  print(f"[{label}] meta keys: {sorted(meta.keys())}; has next cursor: {bool(meta.get('cursor'))}")
+              data = body.get("data") or []
+              print(f"[{label}] observations returned: {len(data)}")
+              if data:
+                  o = data[0]
+                  print(f"[{label}] observation keys+types: " + ", ".join(f"{k}:{tname(v)}" for k, v in sorted(o.items())))
+                  md = o.get("metadata")
+                  if isinstance(md, dict):
+                      print(f"[{label}] metadata key NAMES only: {sorted(md.keys())}")
+                  costs = [o2.get("totalCost") for o2 in data if "totalCost" in o2]
+                  print(f"[{label}] totalCost values (numbers only): {costs[:5]}")
+                  print(f"[{label}] types seen: {sorted({str(o2.get('type')) for o2 in data})}")
+                  print(f"[{label}] traceName values: {sorted({str(o2.get('traceName')) for o2 in data})}")
+                  print(f"[{label}] traceId present on all: {all('traceId' in o2 for o2 in data)}")
+              return body
+
+          base_params = {"fromStartTime": frm, "toStartTime": to, "limit": "20"}
+          call({**base_params, "fields": "core,basic,usage,metadata,trace_context"}, "A all-recent")
+          flt = json.dumps([{"type": "string", "column": "traceName", "operator": "=", "value": "ticket-triage"}])
+          b = call({**base_params, "fields": "core,usage,metadata,trace_context", "filter": flt}, "B traceName=ticket-triage")
+          if b and b.get("data"):
+              keys = [set((o.get("metadata") or {}).keys()) for o in b["data"] if isinstance(o.get("metadata"), dict)]
+              print("[B] any observation metadata has tenant_id/project_id/ticket_id KEYS:",
+                    {k: any(k in s for s in keys) for k in ("tenant_id", "project_id", "ticket_id")})
+              roots = [o for o in b["data"] if o.get("parentObservationId") in (None, "")]
+              print(f"[B] root observations among returned: {len(roots)}")
+          PYEOF
