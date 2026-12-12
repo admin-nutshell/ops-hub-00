@@ -1,0 +1,189 @@
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
+import { createLazyPool } from "./utils";
+
+/**
+ * ADR-0012 PR 2 — in-process AI cost capture.
+ *
+ * After each LiteLLM chat-completion in ticket-triage / ticket-respond /
+ * kb-learn, record ONE agent_cost_events row synchronously using the per-request
+ * cost LiteLLM itself returns (`x-litellm-response-cost`) and its call id
+ * (`x-litellm-call-id`).
+ *
+ * Security Lead conditions implemented here (ADR-0012 "Security Lead conditions"):
+ *  1. Scope comes ONLY from the caller's tenantId/projectId (the ones that scoped
+ *     the ticket read). Nothing from the response (headers/body/model) is scope.
+ *  2. Idempotency key = litellm_request_id (own unique index), ON CONFLICT DO
+ *     NOTHING, never DO UPDATE. Id validated, else a local UUID.
+ *  4. Strict cost parsing; absent/invalid/over-ceiling => NULL cost + cost_source
+ *     marker + one log line + counter. Never a silent 0. Headers never dumped.
+ *  5. Failure isolation: own pool, own connection, own transaction, hard time
+ *     bounds, try/catch that cannot rethrow. recordLlmCost NEVER throws.
+ *
+ * No usage-times-price fallback is implemented (ADR allows one only with an
+ * allowlist keyed by OUR alias; absent cost is recorded as 'absent' instead).
+ */
+
+export type TraceName = "ticket-triage" | "ticket-respond" | "kb-learn";
+
+/** Raw, UNTRUSTED header strings as received (undefined when the header is absent). */
+export type LlmCostRaw = { rawCost?: string; rawCallId?: string };
+
+export type CostSource = "litellm_header" | "absent" | "invalid";
+
+export const COST_HEADER = "x-litellm-response-cost";
+export const CALL_ID_HEADER = "x-litellm-call-id";
+
+/** Per-call ceiling in USD (ADR: well under numeric(12,6)). */
+export const COST_CEILING_USD = 5;
+const COST_RE = /^\d{1,6}(\.\d{1,12})?$/;
+const CALL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Overall wall-clock bound on the whole cost write (connect + queries). */
+export const COST_WRITE_TIMEOUT_MS = 5_000;
+const COST_CONNECT_TIMEOUT_MS = 2_000;
+const COST_DB_TIMEOUT_MS = 2_000;
+
+export const costCaptureCounters = {
+  recorded: 0,
+  costAbsent: 0,
+  costInvalid: 0,
+  writeFailures: 0,
+};
+
+export function _resetCostCaptureCounters(): void {
+  costCaptureCounters.recorded = 0;
+  costCaptureCounters.costAbsent = 0;
+  costCaptureCounters.costInvalid = 0;
+  costCaptureCounters.writeFailures = 0;
+}
+
+/**
+ * Pull the two cost headers off a fetch Response. Tolerates a Response-like
+ * object without `headers` (unit-test stubs). Returns {} when neither is present
+ * so existing return shapes are unchanged for current callers.
+ */
+export function readLlmCostHeaders(resp: unknown): { llmCost?: LlmCostRaw } {
+  const headers = (resp as { headers?: { get?: (n: string) => string | null } } | null)?.headers;
+  if (!headers || typeof headers.get !== "function") return {};
+  const rawCost = headers.get(COST_HEADER) ?? undefined;
+  const rawCallId = headers.get(CALL_ID_HEADER) ?? undefined;
+  if (rawCost === undefined && rawCallId === undefined) return {};
+  return { llmCost: { rawCost, rawCallId } };
+}
+
+export function parseCostHeader(raw: string | undefined | null): {
+  cost: string | null;
+  source: CostSource;
+} {
+  if (raw === undefined || raw === null || raw === "") return { cost: null, source: "absent" };
+  if (!COST_RE.test(raw)) return { cost: null, source: "invalid" };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > COST_CEILING_USD) {
+    return { cost: null, source: "invalid" };
+  }
+  return { cost: raw, source: "litellm_header" };
+}
+
+/** Returns the id if well-formed, else a locally generated UUID. */
+export function validateCallId(raw: string | undefined | null): string {
+  if (typeof raw === "string" && CALL_ID_RE.test(raw)) return raw;
+  return randomUUID();
+}
+
+// Dedicated pool: same credential/env var as the ops pool but a separate Pool
+// instance (never shares a connection with the state/audit transactions), with
+// a connect timeout so a saturated/unreachable DB cannot stall the pipeline.
+const _costPool = createLazyPool("OPS_HUB_APP_LOGIN_URL", 2, {
+  connectionTimeoutMillis: COST_CONNECT_TIMEOUT_MS,
+});
+export function getCostPool(): Pool {
+  return _costPool.get();
+}
+export function _resetCostPool(mock?: Pool): void {
+  _costPool.reset(mock);
+}
+
+async function writeCostRow(p: {
+  traceName: TraceName;
+  tenantId: string;
+  projectId: string;
+  ticketId: string;
+  requestId: string;
+  cost: string | null;
+  source: CostSource;
+}): Promise<void> {
+  const client = await getCostPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SET LOCAL statement_timeout = ${COST_DB_TIMEOUT_MS}`);
+    await client.query(`SET LOCAL lock_timeout = ${COST_DB_TIMEOUT_MS}`);
+    await client.query("SELECT set_config('app.current_tenant', $1, true)", [p.tenantId]);
+    await client.query("SELECT set_config('app.current_project', $1, true)", [p.projectId]);
+    await client.query(
+      `INSERT INTO agent_cost_events
+         (project_id, tenant_id, ticket_id, litellm_request_id, trace_name,
+          total_cost_usd, cost_source, trace_timestamp)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+       ON CONFLICT (litellm_request_id) DO NOTHING`,
+      [p.projectId, p.tenantId, p.ticketId, p.requestId, p.traceName, p.cost, p.source]
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      /* connection already broken; release below discards it */
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Record one cost row. NEVER throws and is bounded by COST_WRITE_TIMEOUT_MS.
+ * Call immediately after the LLM call returns, before deliver()/state writes.
+ */
+export async function recordLlmCost(args: {
+  traceName: TraceName;
+  tenantId: string;
+  projectId: string;
+  ticketId: string;
+  llmCost?: LlmCostRaw;
+}): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { cost, source } = parseCostHeader(args.llmCost?.rawCost);
+    if (source === "absent") costCaptureCounters.costAbsent++;
+    if (source === "invalid") costCaptureCounters.costInvalid++;
+    if (source !== "litellm_header") {
+      console.warn(`[cost-capture] cost ${source} for ${args.traceName}; stored as NULL`);
+    }
+    const requestId = validateCallId(args.llmCost?.rawCallId);
+
+    const work = writeCostRow({
+      traceName: args.traceName,
+      tenantId: args.tenantId,
+      projectId: args.projectId,
+      ticketId: args.ticketId,
+      requestId,
+      cost,
+      source,
+    });
+    work.catch(() => {}); // a late rejection after the timeout won must not be unhandled
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`cost write exceeded ${COST_WRITE_TIMEOUT_MS}ms`)),
+        COST_WRITE_TIMEOUT_MS
+      );
+    });
+    await Promise.race([work, timeout]);
+    costCaptureCounters.recorded++;
+  } catch (err) {
+    costCaptureCounters.writeFailures++;
+    console.warn(`[cost-capture] write failed for ${args.traceName}: ${String(err).slice(0, 200)}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

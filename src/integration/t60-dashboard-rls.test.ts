@@ -274,6 +274,66 @@ describe.skipIf(!hasLogin)("T-60 dashboard RLS / tenant-scoping (live, login-rol
       }
     });
 
+    // ADR-0012 condition 12 — in-process cost capture RLS. Needs the PR 2 migration
+    // (20261212120000_adr0012_agent_cost_inprocess_capture.sql) applied to the DB under
+    // test, so it is OPT-IN via ADR0012_MIGRATION_APPLIED=1. Without a live DB +
+    // applied migration (CI, unit runs) it is reported as skipped, never silently green.
+    // Insert shape mirrors src/inngest/cost-capture.ts exactly. ROLLBACK-only.
+    describe.skipIf(!process.env.ADR0012_MIGRATION_APPLIED)(
+      "ADR-0012 in-process cost capture RLS",
+      () => {
+        const insertSql = `INSERT INTO agent_cost_events
+           (project_id, tenant_id, ticket_id, litellm_request_id, trace_name,
+            total_cost_usd, cost_source, trace_timestamp)
+         VALUES ($1,$2,NULL,$3,'ticket-triage',0.0012,'litellm_header', now())
+         ON CONFLICT (litellm_request_id) DO NOTHING`;
+
+        it("an in-process insert whose row scope mismatches the GUC is rejected by WITH CHECK", async () => {
+          const c = await pool.connect();
+          try {
+            await c.query("BEGIN");
+            await c.query("SELECT set_config('app.current_tenant', $1, true)", [T()]);
+            await c.query("SELECT set_config('app.current_project', $1, true)", [P()]);
+            // Row claims a DIFFERENT tenant than the GUC → agent_cost_events_write rejects.
+            await expect(
+              c.query(insertSql, [P(), randomUUID(), `${RUN_TAG}-mismatch`])
+            ).rejects.toThrow(/row-level security|violates/i);
+          } finally {
+            await c.query("ROLLBACK");
+            c.release();
+          }
+        });
+
+        it("a second tenant cannot read the in-process row; duplicate request id is a no-op", async () => {
+          const c = await pool.connect();
+          try {
+            await c.query("BEGIN");
+            await c.query("SELECT set_config('app.current_tenant', $1, true)", [T()]);
+            await c.query("SELECT set_config('app.current_project', $1, true)", [P()]);
+            const id = `${RUN_TAG}-inproc`;
+            const first = await c.query(insertSql, [P(), T(), id]);
+            expect(first.rowCount).toBe(1);
+            const dup = await c.query(insertSql, [P(), T(), id]);
+            expect(dup.rowCount).toBe(0); // ON CONFLICT DO NOTHING
+            const mine = await c.query(
+              "SELECT count(*)::int AS n FROM agent_cost_events WHERE litellm_request_id = $1",
+              [id]
+            );
+            expect((mine.rows[0] as { n: number }).n).toBe(1);
+            await c.query("SELECT set_config('app.current_tenant', $1, true)", [randomUUID()]);
+            const other = await c.query(
+              "SELECT count(*)::int AS n FROM agent_cost_events WHERE litellm_request_id = $1",
+              [id]
+            );
+            expect((other.rows[0] as { n: number }).n).toBe(0);
+          } finally {
+            await c.query("ROLLBACK");
+            c.release();
+          }
+        });
+      }
+    );
+
     it("Check 2 (FIXED T-66): a NULL-tenant platform_incident IS visible with the project GUC, and hidden without it", async () => {
       const c = await pool.connect();
       try {

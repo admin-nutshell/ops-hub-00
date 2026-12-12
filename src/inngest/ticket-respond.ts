@@ -3,6 +3,7 @@ import { inngest } from "./client";
 import { langfuse } from "../langfuse";
 import { createLazyPool, escapeXml, type Urgency, URGENCIES } from "./utils";
 import { resolveModelRouting, type ResolvedRouting } from "./modelRouting";
+import { readLlmCostHeaders, recordLlmCost, type LlmCostRaw } from "./cost-capture";
 
 /**
  * T-23 — ticket-respond.
@@ -55,6 +56,8 @@ export type DraftResult = {
   promptTokens?: number;
   completionTokens?: number;
   resolvedModel?: string;
+  /** ADR-0012: raw untrusted LiteLLM cost headers; absent when none were returned. */
+  llmCost?: LlmCostRaw;
 };
 
 export type RespondResult =
@@ -166,6 +169,7 @@ export async function draftResponse(input: DraftInput, model?: string): Promise<
     throw new Error(`LiteLLM ${resp.status}: ${text.slice(0, 200)}`);
   }
 
+  const costHeaders = readLlmCostHeaders(resp);
   const json = (await resp.json()) as {
     model?: string;
     choices: Array<{ message: { content: string } }>;
@@ -181,6 +185,7 @@ export async function draftResponse(input: DraftInput, model?: string): Promise<
     promptTokens: json.usage?.prompt_tokens,
     completionTokens: json.usage?.completion_tokens,
     resolvedModel: json.model,
+    ...costHeaders,
   };
 }
 
@@ -348,6 +353,16 @@ export async function respondOneTicket(
       throw primaryErr;
     }
   }
+  // ADR-0012: record this call's cost (own pool/txn, never throws, bounded)
+  // BEFORE deliver() and the state/audit transaction.
+  await recordLlmCost({
+    traceName: "ticket-respond",
+    tenantId,
+    projectId,
+    ticketId,
+    llmCost: result.llmCost,
+  });
+
   generation?.end({
     output: result.text,
     ...(result.resolvedModel && { model: result.resolvedModel }),
