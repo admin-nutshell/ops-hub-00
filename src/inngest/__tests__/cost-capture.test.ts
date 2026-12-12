@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import {
   COST_CEILING_USD,
   COST_WRITE_TIMEOUT_MS,
+  describeCostShape,
   _resetCostCaptureCounters,
   _resetCostPool,
   costCaptureCounters,
@@ -35,6 +36,10 @@ describe("parseCostHeader", () => {
     "1e-3",
     "8.1e-05",
     "2.5E-10",
+    "0.00028529999999999997",
+    "1.5e-05",
+    "0.1234567890123456789012345", // 25 fractional digits
+    "1e-99",
   ])("accepts %s within the ceiling", (raw) => {
     expect(Number(raw)).toBeLessThanOrEqual(COST_CEILING_USD);
     expect(parseCostHeader(raw)).toEqual({ cost: raw, source: "litellm_header" });
@@ -54,7 +59,7 @@ describe("parseCostHeader", () => {
     "1e+3",
     "1e3",
     "1e-",
-    "1e-123",
+    "1e-100",
     "1e--3",
     "e-3",
     "-0.5",
@@ -68,7 +73,7 @@ describe("parseCostHeader", () => {
     "Infinity",
     "abc",
     "1,5",
-    "0.1234567890123", // 13 decimals
+    "0.12345678901234567890123456", // 26 fractional digits
     "1234567", // 7 integer digits
   ])("malformed %j => NULL cost, source 'invalid'", (raw) => {
     expect(parseCostHeader(raw)).toEqual({ cost: null, source: "invalid" });
@@ -196,6 +201,30 @@ describe("recordLlmCost", () => {
     expect(params[6]).toBe("absent");
     expect(costCaptureCounters.costAbsent).toBe(1);
     expect(console.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs only the SHAPE of a rejected cost, never any raw value characters", async () => {
+    const client = makeClient([]);
+    _resetCostPool(costPool(client));
+    const raw = "7.31e+777SECRETxyz";
+    await recordLlmCost({
+      traceName: "ticket-respond",
+      tenantId: "t",
+      projectId: "p",
+      ticketId: "k",
+      llmCost: { rawCost: raw, rawCallId: "id-shape" },
+    });
+    const logged = (console.warn as ReturnType<typeof vi.fn>).mock.calls.flat().join(" ");
+    expect(logged).toContain(
+      "len=18 int_digits=1 frac_digits=2 has_exponent=true first_char=digit"
+    );
+    for (const frag of ["7.31", "SECRET", "xyz", "777", "e+", raw]) {
+      expect(logged).not.toContain(frag);
+    }
+    expect(describeCostShape("-1")).toBe(
+      "len=2 int_digits=0 frac_digits=0 has_exponent=false first_char=other"
+    );
+    expect(costCaptureCounters.costInvalid).toBe(1);
   });
 
   it("invalid / over-ceiling cost => NULL + 'invalid', never 0, raw value not logged", async () => {

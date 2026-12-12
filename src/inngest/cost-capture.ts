@@ -36,7 +36,12 @@ export const CALL_ID_HEADER = "x-litellm-call-id";
 
 /** Per-call ceiling in USD (ADR: well under numeric(12,6)). */
 export const COST_CEILING_USD = 5;
-const COST_RE = /^\d{1,6}(\.\d{1,12})?([eE]-\d{1,2})?$/;
+// Fractional part up to 25 digits: LiteLLM sends Python float reprs (e.g.
+// 0.00028529999999999997, 20 fractional digits). Exponent: negative only, at most 2 digits.
+// Postgres numeric accepts both forms as a text parameter and rounds to numeric(12,6); the
+// cap keeps the worst-case scale (25 + 99 = 124) far below numeric's display-scale limit
+// (1000), so no accepted string can make the INSERT error on exponent range.
+const COST_RE = /^\d{1,6}(\.\d{1,25})?([eE]-\d{1,2})?$/;
 const CALL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** Overall wall-clock bound on the whole cost write (connect + queries). */
@@ -85,6 +90,19 @@ export function parseCostHeader(raw: string | undefined | null): {
     return { cost: null, source: "invalid" };
   }
   return { cost: raw, source: "litellm_header" };
+}
+
+/**
+ * Diagnostic SHAPE of a rejected cost string. Contains only counts/booleans/a class label,
+ * never any character of the raw value (it is untrusted and must not be logged).
+ */
+export function describeCostShape(raw: string): string {
+  const intDigits = /^\d*/.exec(raw)![0].length;
+  const dot = raw.indexOf(".");
+  const fracDigits = dot < 0 ? 0 : /^\d*/.exec(raw.slice(dot + 1))![0].length;
+  const hasExponent = /[eE]/.test(raw);
+  const firstClass = /^\d/.test(raw) ? "digit" : "other";
+  return `len=${raw.length} int_digits=${intDigits} frac_digits=${fracDigits} has_exponent=${hasExponent} first_char=${firstClass}`;
 }
 
 /** Returns the id if well-formed, else a locally generated UUID. */
@@ -187,7 +205,11 @@ export async function recordLlmCost(args: {
     const { cost, source } = parseCostHeader(args.llmCost?.rawCost);
     if (source === "absent") costCaptureCounters.costAbsent++;
     if (source === "invalid") costCaptureCounters.costInvalid++;
-    if (source !== "litellm_header") {
+    if (source === "invalid") {
+      console.warn(
+        `[cost-capture] cost invalid for ${args.traceName}; stored as NULL; shape: ${describeCostShape(args.llmCost?.rawCost ?? "")}`
+      );
+    } else if (source !== "litellm_header") {
       console.warn(`[cost-capture] cost ${source} for ${args.traceName}; stored as NULL`);
     }
     const requestId = validateCallId(args.llmCost?.rawCallId);
