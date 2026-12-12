@@ -60,7 +60,8 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 #
 # CREDENTIAL (SC1 / Amendment A2): E2E_MONITOR_DB_URL, a role
 # (`e2e_monitor`, supabase/migrations/20260712000000_t98_e2e_monitor_role.sql)
-# with SELECT/INSERT/UPDATE on `tickets` ONLY, gated by RLS policies that
+# with SELECT/INSERT/UPDATE on `tickets` (originally its ONLY table; ADR-0012
+# PR 3 adds a SELECT-only grant on `agent_cost_events`, see below), gated by RLS policies that
 # HARDCODE this tenant/project pair — NOT `OPS_HUB_APP_LOGIN_URL` (REJECTED by
 # the review: that credential's tenant scoping is CLIENT-ASSERTED via a GUC,
 # which in this unattended 24/7 scheduled context means unbounded prod
@@ -364,12 +365,16 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # DISABLED manually in GitHub and stays that way until ALL of the following:
 #   1. supabase/migrations/20261212130000_adr0012_e2e_monitor_cost_select.sql
 #      has been applied by the founder (and 20261212120000 before it);
-#   2. verify-e2e-monitor-role.yml is green (all eight checks);
+#   2. verify-e2e-monitor-role.yml is green (all nine checks);
 #   3. a manual mode=simulate-failure run has proven the renamed-step wiring
 #      (an `if:` that referenced the old step id evaluates to empty silently —
 #      the BC1 bug class; this PR greps for zero remaining references, but only
 #      a real run proves the incident wiring);
 #   4. a manual mode=live run is green, including cost_assert.
+#   5. scripts/t98-gate.sh must treat a run whose only failed steps match
+#      "Assert run-bound AI cost*" as a warning, not a failure (otherwise a
+#      cost-only red blocks prod promotion). Do not enable the schedule until
+#      that lands.
 # Do not change the cron or enable the schedule from a PR.
 
 on:
@@ -552,9 +557,10 @@ jobs:
           # the dispatch (the next step). cost_assert requires cost rows whose
           # DB-defaulted synced_at is strictly later. A failure here is a reset-class
           # failure (the DB round-trip itself failed) and may legitimately page.
-          TS=$(psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -tAc "select now()" 2>/dev/null) && TRC=0 || TRC=$?
+          TS=$(printf '%s\n' "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -tA -f - 2>/dev/null) && TRC=0 || TRC=$?
           TS=$(printf '%s' "$TS" | tr -d '\r\n')
-          if [ "$TRC" -ne 0 ] || ! printf '%s' "$TS" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+[+-][0-9]{2}(:?[0-9]{2})?$'; then
+          if [ "$TRC" -ne 0 ] || ! printf '%s' "$TS" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$'; then
             echo "::error::Could not capture a DB-side now() after the sentinel reset (psql exit $TRC, or unexpected format). cost_assert needs it to be run-bound."
             exit 1
           fi
@@ -607,6 +613,8 @@ jobs:
           fi
           echo "Sentinel ticket reached state='responded' — triage + respond + DB-state hops all completed."
 
+      # DO NOT RENAME this step: the streak step below matches its name by the
+      # prefix "Assert run-bound AI cost", and scripts/t98-gate.sh will too.
       - name: Assert run-bound AI cost rows exist for the sentinel ticket (ADR-0012)
         # A failure here fails the run (team-facing red) but is deliberately NOT
         # referenced by any incident-open condition below (ADR-0012 condition 9).
@@ -693,7 +701,8 @@ jobs:
           # Count a prior failure unless its failed-step set is exactly cost_assert.
           FAIL_COUNT=0
           for PREV_ID in $(echo "$PREV" | jq -r '.[] | select(.conclusion == "failure") | .databaseId'); do
-            PREV_JOBS=$(gh run view "$PREV_ID" --repo "${{ github.repository }}" --json jobs)
+            # An API blip counts as a failure (the old behaviour), never a silent suppress.
+            PREV_JOBS=$(gh run view "$PREV_ID" --repo "${{ github.repository }}" --json jobs) || PREV_JOBS=""
             COST_ONLY=$(echo "$PREV_JOBS" | jq '[.jobs[].steps[] | select(.conclusion == "failure") | .name] as $f | ($f | length) > 0 and ($f | all(startswith("Assert run-bound AI cost")))')
             if [ "$COST_ONLY" = "true" ]; then
               echo "  run $PREV_ID failed ONLY in cost_assert (accounting) — not counted towards the customer-facing streak."

@@ -43,6 +43,11 @@ name: T-98 verify — e2e_monitor scope (dispositive negative tests)
 #       wrongly present the statement is a no-op: this check can never write.
 #   (h) catalog check: has_table_privilege is true for SELECT and false for
 #       INSERT/UPDATE/DELETE/TRUNCATE
+#   (i) structural catalog check (readable by any role): RLS is enabled on
+#       public.agent_cost_events AND exactly one policy applies to e2e_monitor
+#       or public. This makes the isolation proof structural, not just
+#       behavioural: (e) alone passes vacuously if RLS were off and no other
+#       tenant's rows existed.
 # Logs are public: these checks print only counts and pass/fail.
 
 on:
@@ -246,6 +251,24 @@ jobs:
           fi
           echo "(h) PASS: e2e_monitor holds SELECT only on agent_cost_events."
 
+      - name: (i) structural RLS check on agent_cost_events -> RLS on, exactly one policy applies to e2e_monitor/public
+        id: check_i
+        continue-on-error: true
+        run: |
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          OUT=$(printf '%s\n' "select c.relrowsecurity, (select count(*) from pg_policies p where p.schemaname='public' and p.tablename='agent_cost_events' and p.roles && array['e2e_monitor','public']::name[]) from pg_class c where c.oid='public.agent_cost_events'::regclass" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -tA -F ' ' -f - 2>&1) && RC=0 || RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::(i) FAILED — the catalog query errored (psql exit $RC). Failing closed."
+            exit 1
+          fi
+          LINE=$(printf '%s\n' "$OUT" | grep -E '^[tf] [0-9]+$' | tail -1 || true)
+          if [ "$LINE" != "t 1" ]; then
+            echo "::error::(i) FAILED — expected 'rls_enabled=t policies_applying=1', got '${LINE:-<unparseable>}'. Either RLS is off on agent_cost_events or the number of policies reaching e2e_monitor/public is not exactly one."
+            exit 1
+          fi
+          echo "(i) PASS: RLS enabled on agent_cost_events and exactly 1 policy applies to e2e_monitor/public."
+
       - name: Summary + exit-criteria gate
         if: always()
         env:
@@ -257,6 +280,7 @@ jobs:
           F: ${{ steps.check_f.outcome }}
           G: ${{ steps.check_g.outcome }}
           H: ${{ steps.check_h.outcome }}
+          I: ${{ steps.check_i.outcome }}
         run: |
           echo "============================================================"
           echo " T-98 — e2e_monitor scope verification"
@@ -269,13 +293,14 @@ jobs:
           echo " (f) synthetic-scope cost SELECT works    : $F"
           echo " (g) cost table writes denied             : $G"
           echo " (h) cost table privileges SELECT-only    : $H"
+          echo " (i) RLS on + exactly one policy applies : $I"
           echo ""
           FAIL=false
-          for outcome in "$A" "$B" "$C" "$D" "$E" "$F" "$G" "$H"; do
+          for outcome in "$A" "$B" "$C" "$D" "$E" "$F" "$G" "$H" "$I"; do
             [ "$outcome" = "success" ] || FAIL=true
           done
           if [ "$FAIL" = "true" ]; then
-            echo "::error::One or more checks did not pass. Do NOT enable monitor-e2e-pipeline.yml's schedule or trust this role until all eight are green. Needs Security Lead re-review before relying on this credential."
+            echo "::error::One or more checks did not pass. Do NOT enable monitor-e2e-pipeline.yml's schedule or trust this role until all nine are green. Needs Security Lead re-review before relying on this credential."
             exit 1
           fi
-          echo "All eight checks PASS. e2e_monitor's scope matches the design exactly — structurally blind to the real prod tenant on SELECT, cannot INSERT into it, can fully read/write its own synthetic-tenant sentinel ticket, cannot rewrite that row's tenant_id to escape scope, can only SELECT (never write) the cost table, and is blind to other tenants' cost rows. Ready for Security Lead sign-off (T-90-style) before the schedule is trusted."
+          echo "All nine checks PASS. e2e_monitor's scope matches the design exactly — structurally blind to the real prod tenant on SELECT, cannot INSERT into it, can fully read/write its own synthetic-tenant sentinel ticket, cannot rewrite that row's tenant_id to escape scope, can only SELECT (never write) the cost table, and is blind to other tenants' cost rows. Ready for Security Lead sign-off (T-90-style) before the schedule is trusted."
