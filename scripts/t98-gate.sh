@@ -29,7 +29,7 @@
 # 16 most recent completed `event=schedule` runs of monitor-e2e-pipeline.yml
 # all report `conclusion=success`, but 13 of them are clean `staging_guard`
 # skips — the most recent run that actually exercised reset/dispatch/poll/
-# LangFuse was ~74 HOURS earlier (ops-hub-staging apparently left running
+# the trace-or-cost assertion (LangFuse then, cost_assert since ADR-0012) was ~74 HOURS earlier (ops-hub-staging apparently left running
 # through this same day's heavy deploy activity). A gate that trusted
 # `conclusion=success` blindly would have waved through a promotion on top
 # of THREE DAYS of unverified downstream-pipeline coverage — exactly the
@@ -100,6 +100,21 @@
 # /health/env + /health/litellm-internal rather than trying to scope itself
 # to "risky" deploys only.
 #
+# ADR-0012 COST-ONLY FAILURE IS A WARNING, NOT A BLOCK: the monitor's
+# `cost_assert` step (name prefix "Assert run-bound AI cost") checks that
+# in-process AI cost accounting recorded this run's LLM calls. It fails the
+# monitor run (team-facing red) but, by ADR-0012 condition 9, deliberately
+# never feeds the customer-facing incident path, because it says nothing
+# about whether the ticket pipeline itself works (reset/dispatch/poll to
+# state='responded' all passed). When the latest real run's conclusion is
+# not success, this script therefore fetches that run's failed steps and, if
+# EVERY failed step name starts with that prefix, emits a ::warning:: and
+# continues to the staleness check. Anything else FAILS CLOSED (exit 1):
+# any other failed step, an empty/unreadable step list (including a renamed
+# step), or a gh/API error. The prefix is a contract with the monitor
+# workflow's step name; do not rename one without the other. The prod-deploy
+# break-glass is unchanged.
+#
 # Usage:
 #   t98-gate.sh
 #
@@ -167,7 +182,7 @@ for i in $(seq 0 $((COUNT - 1))); do
   # 'true'`) is the correct discriminator: it only runs when the guard step
   # found real credentials AND a real sentinel ticket id present, i.e. only
   # when a genuine downstream check was actually attempted this cycle. It is
-  # NOT keyed on `langfuse` or any later step — those are gated on upstream
+  # NOT keyed on `cost_assert` (formerly `langfuse`) or any later step — those are gated on upstream
   # step outcomes too (e.g. `poll.outcome == 'success'`), so a genuinely
   # FAILED real check would itself skip them, which would make a broken
   # cycle look like "no real check taken" and walk the gate past a real
@@ -189,8 +204,28 @@ for i in $(seq 0 $((COUNT - 1))); do
   echo "Most recent real check age: ${AGE_HOURS}h (threshold ${MAX_STALENESS_HOURS}h)."
 
   if [ "$CONCLUSION" != "success" ]; then
-    echo "::error::T-98 gate FAILED: the most recent REAL downstream-pipeline check (run $RUN_ID, $CREATED_AT) reports conclusion=$CONCLUSION. The synthetic-ticket monitor confirms the production ticket pipeline is NOT healthy — refusing to promote a change on top of a known-broken pipeline. Inspect https://github.com/$REPO/actions/runs/$RUN_ID before retrying. This is exactly the failure class T-98 exists to catch (T-71/FQ-69/FQ-70)."
-    exit 1
+    # ADR-0012: a run whose ONLY failed steps are the cost-accounting assertion
+    # is a warning, not a block (see header). Fail closed on everything else:
+    # a gh/API error or an empty list leaves FAILED_STEPS empty -> N=0 -> exit 1.
+    FAILED_STEPS=$(gh run view "$RUN_ID" --repo "$REPO" --json jobs \
+      --jq '.jobs[].steps[] | select(.conclusion == "failure") | .name' 2>/dev/null) || FAILED_STEPS=""
+    FAILED_N=0
+    COST_ONLY=true
+    while IFS= read -r STEP_NAME; do
+      [ -n "$STEP_NAME" ] || continue
+      FAILED_N=$((FAILED_N + 1))
+      case "$STEP_NAME" in
+        "Assert run-bound AI cost"*) ;;
+        *) COST_ONLY=false ;;
+      esac
+    done <<< "$FAILED_STEPS"
+
+    if [ "$FAILED_N" -ge 1 ] && [ "$COST_ONLY" = "true" ]; then
+      echo "::warning::T-98 gate: the monitor's cost assertion failed in run $RUN_ID ($CREATED_AT) but the pipeline itself is healthy (reset, dispatch and poll to state='responded' all passed; the only failed step(s) match 'Assert run-bound AI cost*'). AI cost accounting needs attention but does not block this promotion. Continuing to the staleness check. Inspect https://github.com/$REPO/actions/runs/$RUN_ID."
+    else
+      echo "::error::T-98 gate FAILED: the most recent REAL downstream-pipeline check (run $RUN_ID, $CREATED_AT) reports conclusion=$CONCLUSION. The synthetic-ticket monitor confirms the production ticket pipeline is NOT healthy (or its failed steps could not be read/classified; this gate fails closed) — refusing to promote a change on top of a known-broken pipeline. Inspect https://github.com/$REPO/actions/runs/$RUN_ID before retrying. This is exactly the failure class T-98 exists to catch (T-71/FQ-69/FQ-70)."
+      exit 1
+    fi
   fi
 
   if [ "$AGE_HOURS" -gt "$MAX_STALENESS_HOURS" ]; then
