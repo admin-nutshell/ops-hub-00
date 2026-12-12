@@ -5,7 +5,7 @@ import type { Pool } from "pg";
 // package agentCost.ts / evalHealth.ts / T-58 live in), so there is exactly
 // one place for T-60 to audit RLS/tenant scoping.
 import { createLazyPool } from "../../src/inngest/utils";
-import { getDailyCostForTenant, getTotalCostForTenant } from "../../src/metrics/agentCost";
+import { getDailyCostForTenant, getTotalCostSummary } from "../../src/metrics/agentCost";
 import { getEvalHealth } from "../../src/metrics/evalHealth";
 import {
   getOpenTicketCounts,
@@ -57,7 +57,7 @@ export const loadPlatformIncidents = (limit = 20) =>
   getPlatformIncidents(pool(), DASHBOARD_PROJECT_ID, limit);
 
 export const loadAgentCostTotal = (windowDays = 30) =>
-  getTotalCostForTenant(pool(), DASHBOARD_PROJECT_ID, DASHBOARD_TENANT_ID, windowDays);
+  getTotalCostSummary(pool(), DASHBOARD_PROJECT_ID, DASHBOARD_TENANT_ID, windowDays);
 
 export const loadAgentCostDaily = (windowDays = 30) =>
   getDailyCostForTenant(pool(), DASHBOARD_PROJECT_ID, DASHBOARD_TENANT_ID, windowDays);
