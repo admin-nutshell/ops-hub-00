@@ -5,7 +5,8 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # healthy; it says nothing about whether an actual ticket event, dispatched
 # through the REAL Inngest pipeline, makes it all the way through
 # classify -> triage DB update -> respond draft -> FreeScout delivery ->
-# DB state='responded' -> a LangFuse trace. Three prior incidents (T-71,
+# DB state='responded' -> run-bound AI cost rows (ADR-0012; this used to be a
+# LangFuse trace). Three prior incidents (T-71,
 # FQ-69, FQ-70) were all "a green health signal while the real path was 100%
 # broken" — this monitor exists to catch the fourth one before a founder
 # notices missing replies, not after.
@@ -18,7 +19,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # conversation would land in the REAL prod tenant by construction, not the
 # synthetic one. Coverage here starts at Inngest event dispatch (the same
 # point sweepNewTickets/the poller would normally hand off to) and runs
-# through triage -> respond -> DB state -> LangFuse trace. Intake stays
+# through triage -> respond -> DB state -> in-process cost rows. Intake stays
 # covered by T-97 (the auth hop) + the FQ-69-era manual diagnostics. Do not
 # describe this monitor as "full pipeline coverage" — it is downstream-of-
 # intake coverage, which is the real gap T-98 was scoped to close.
@@ -59,7 +60,8 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 #
 # CREDENTIAL (SC1 / Amendment A2): E2E_MONITOR_DB_URL, a role
 # (`e2e_monitor`, supabase/migrations/20260712000000_t98_e2e_monitor_role.sql)
-# with SELECT/INSERT/UPDATE on `tickets` ONLY, gated by RLS policies that
+# with SELECT/INSERT/UPDATE on `tickets` (originally its ONLY table; ADR-0012
+# PR 3 adds a SELECT-only grant on `agent_cost_events`, see below), gated by RLS policies that
 # HARDCODE this tenant/project pair — NOT `OPS_HUB_APP_LOGIN_URL` (REJECTED by
 # the review: that credential's tenant scoping is CLIENT-ASSERTED via a GUC,
 # which in this unattended 24/7 scheduled context means unbounded prod
@@ -101,7 +103,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # open a status-page incident" step's `if:` used to be a bare
 # `steps.<x>.outcome == 'failure'` OR-chain with NO failure()/always()/
 # cancelled() status function. GitHub Actions implicitly ANDs a bare `if:`
-# with success(), so once reset/dispatch/poll/langfuse actually failed, the
+# with success(), so once reset/dispatch/poll (and, then, the LangFuse step) actually failed, the
 # job's own success() went false and the incident step was SKIPPED, not run
 # — the status-page paging half of SC8 was dead code. Fixed by adding
 # `failure()` to the condition (the review's "more standard" option;
@@ -161,7 +163,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 #      watchers to discount this monitor's red runs — exactly the signal this
 #      monitor cannot afford to be noisy about. NO status-page incident is
 #      opened for this case (SC8 stays reserved for a confirmed downstream-
-#      chain break via reset/dispatch/poll/langfuse failure, not an internal
+#      chain break via reset/dispatch/poll failure, not an internal
 #      precondition miss) — this falls out for free, untouched: the "On
 #      failure" step's existing `steps.guard.outputs.ready == 'true'`
 #      condition is never true when "Guard — required credentials" itself
@@ -212,7 +214,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # mode=simulate-staging-running (NEW, manual verification only — never on the
 #   schedule): forces staging_guard to treat ops-hub-staging as RUNNING
 #   WITHOUT querying real SSH/Coolify state at all — proves the case-2
-#   skip-clean abort branch fires for real (Reset/Dispatch/Poll/LangFuse and
+#   skip-clean abort branch fires for real (Reset/Dispatch/Poll/cost assertion and
 #   the incident-open step all stay skipped, job stays green) without
 #   requiring staging to actually be left running or touching any live
 #   infrastructure. Same "extend the existing mode input, don't invent a
@@ -241,7 +243,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 #
 # WHY N=2, NOT "NONE": the no-noise evidence is thin (7 runs over ~2 days) and
 # is not symmetric proof that no future single-shot blip will ever occur.
-# Critically, `reset` / `dispatch` / `langfuse` are each a SINGLE HTTP or DB
+# Critically, `reset` / `dispatch` (and, at the time, the LangFuse step) are each a SINGLE HTTP or DB
 # round-trip with NO internal retry (unlike `poll`, which already tolerates
 # transient blips via its own 30x20s loop) — a single transient Inngest 503,
 # LangFuse rate-limit, or DB connection hiccup fails the run immediately and,
@@ -285,7 +287,7 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # `conclusion=failure`? Checked against real history: run 29284121758 (T-111's
 # own `mode=simulate-staging-running` proof run) concluded `success` even
 # though `staging_guard` tripped and every downstream step (reset/dispatch/
-# poll/langfuse/incident-open) was skipped. The missing-secrets dormant guard
+# poll/cost-assertion/incident-open) was skipped. The missing-secrets dormant guard
 # shares the exact same shape (the guard step itself always exits 0; every
 # downstream step cascades to `skipped`, not `failure`, via its own `if:`
 # condition; no step ever exits non-zero) so it reports `success` for the
@@ -308,6 +310,72 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 # live): two chained `mode=simulate-failure` dispatches, same technique T-102
 # used to prove its own threshold. Run links + outcomes in DECISIONS.md's
 # 2026-07-14 "T-113" entry.
+#
+# ADR-0012 PR 3 (FQ-83) — THE MONITOR NO LONGER READS LANGFUSE:
+# LangFuse Cloud removed GET /api/public/traces on 2026-11-16 (HTTP 410), which
+# made the old "Assert a LangFuse trace exists" step unpassable, so this
+# workflow was disabled to avoid a false customer-facing incident. That step is
+# replaced by a RUN-BOUND DATABASE COST ASSERTION (step id: cost_assert),
+# implementing ADR-0012 Security Lead conditions 7-10
+# (docs/adr/0012-in-process-cost-capture.md):
+#   - The reset step captures a DB-side now() (output run_started_at). The
+#     assertion then requires, for the sentinel ticket in the synthetic
+#     tenant/project, at least one `ticket-triage` row AND one `ticket-respond`
+#     row in agent_cost_events whose DB-DEFAULTED synced_at is strictly later
+#     than that now() (never the app-supplied trace_timestamp), each with a real
+#     cost (cost_source = 'litellm_header', total_cost_usd not null). The
+#     sentinel is ONE permanent ticket, so "a row exists" would be true forever;
+#     the timestamp bound is what makes the assertion about THIS run.
+#   - The cost write happens before deliver() and before the DB state moves to
+#     'responded', so by the time the poll step succeeds both rows are already
+#     committed; the assertion still polls briefly (bounded) rather than assume.
+#   - It reads through e2e_monitor (NOT OPS_HUB_APP_LOGIN_URL), which gains a
+#     SELECT-only grant + hardcoded-scope RLS policy on agent_cost_events via
+#     supabase/migrations/20261212130000_adr0012_e2e_monitor_cost_select.sql
+#     (founder applies it via the SQL editor). verify-e2e-monitor-role.yml
+#     checks (e)-(h) prove it cannot read another tenant's cost rows and cannot
+#     write the table.
+#   - Logs are public: this step prints only pass/fail and row COUNTS. No ids,
+#     costs, tenant or ticket values.
+#   - INCIDENT BEHAVIOUR (condition 9): a cost_assert failure fails the Actions
+#     run (team-facing red + GitHub's failed-run email) but is NOT in the
+#     condition of the streak step, the incident-open step or the sub-threshold
+#     step, and the T-113 streak lookback below does not count a run whose ONLY
+#     failed step was cost_assert. Only reset/dispatch/poll failures can open a
+#     customer-facing incident. The "resolve open incident" step keys off the
+#     poll step succeeding (with !cancelled()), so an accounting failure cannot
+#     strand an open incident. Surfacing cost failures on the public status page
+#     is a business decision for FOUNDER_QUEUE.md, not a default.
+#   - LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY are removed from this job's env.
+#
+# WHAT THIS MONITOR COVERS NOW: Inngest event dispatch -> classify -> triage DB
+# update -> respond draft -> FreeScout internal note -> DB state='responded'
+# -> exactly the cost-capture side effects of those two LLM calls (a real
+# LiteLLM-reported cost per call, scoped to the synthetic tenant).
+# WHAT IT DOES NOT COVER: FreeScout intake/polling (see SC10 above); LangFuse
+# tracing/observability health (tracing is unchanged by ADR-0012 and is no
+# longer asserted here); kb-learn cost capture (the sentinel flow does not run
+# it); "known under-count" calls (ADR-0012: a paid call whose output was
+# rejected is not recorded, so this assertion proves cost IS recorded for the
+# used completions, not that totals are complete).
+# A cost_assert failure means cost accounting broke (or the LiteLLM cost header
+# is missing); it does not by itself mean customers are affected.
+#
+# RE-ENABLING THE SCHEDULE (condition 10) — this workflow is currently
+# DISABLED manually in GitHub and stays that way until ALL of the following:
+#   1. supabase/migrations/20261212130000_adr0012_e2e_monitor_cost_select.sql
+#      has been applied by the founder (and 20261212120000 before it);
+#   2. verify-e2e-monitor-role.yml is green (all nine checks);
+#   3. a manual mode=simulate-failure run has proven the renamed-step wiring
+#      (an `if:` that referenced the old step id evaluates to empty silently —
+#      the BC1 bug class; this PR greps for zero remaining references, but only
+#      a real run proves the incident wiring);
+#   4. a manual mode=live run is green, including cost_assert.
+#   5. scripts/t98-gate.sh must treat a run whose only failed steps match
+#      "Assert run-bound AI cost*" as a warning, not a failure (otherwise a
+#      cost-only red blocks prod promotion). Do not enable the schedule until
+#      that lands.
+# Do not change the cron or enable the schedule from a PR.
 
 on:
   schedule:
@@ -362,8 +430,6 @@ jobs:
       MODE: ${{ inputs.mode || 'live' }}
       E2E_MONITOR_DB_URL: ${{ secrets.E2E_MONITOR_DB_URL }}
       E2E_MONITOR_INNGEST_KEY: ${{ secrets.E2E_MONITOR_INNGEST_KEY }}
-      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
-      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
       SENTINEL_TICKET_ID: ${{ vars.E2E_SENTINEL_TICKET_ID }}
     steps:
       # ── T-111 / SC7 option (ii): staging-stopped guard ─────────────────────
@@ -389,7 +455,7 @@ jobs:
           fi
 
           if [ "$MODE" = "simulate-staging-running" ]; then
-            echo "::notice title=T-111 monitor SIMULATE-STAGING-RUNNING mode::Manual verification-only run (never scheduled). Forces this guard to treat ops-hub-staging as RUNNING WITHOUT querying real SSH/Coolify state, proving that Reset/Dispatch/Poll/LangFuse and the incident-open step all correctly stay skipped when the guard trips — without needing to actually leave staging running (this guard is read-only and never starts/stops anything itself)."
+            echo "::notice title=T-111 monitor SIMULATE-STAGING-RUNNING mode::Manual verification-only run (never scheduled). Forces this guard to treat ops-hub-staging as RUNNING WITHOUT querying real SSH/Coolify state, proving that Reset/Dispatch/Poll/cost assertion and the incident-open step all correctly stay skipped when the guard trips — without needing to actually leave staging running (this guard is read-only and never starts/stops anything itself)."
             echo "::warning title=T-111 SC7 guard SIMULATED — treating ops-hub-staging as RUNNING::This is a forced verification run (mode=simulate-staging-running), not a real reading of infrastructure state. See DECISIONS.md for the run that used this to prove the guard's abort branch."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -487,6 +553,19 @@ jobs:
             exit 1
           fi
           echo "Sentinel ticket $TARGET_ID reset to state='new'."
+          # ADR-0012 condition 8: capture a DB-side now() AFTER the reset and BEFORE
+          # the dispatch (the next step). cost_assert requires cost rows whose
+          # DB-defaulted synced_at is strictly later. A failure here is a reset-class
+          # failure (the DB round-trip itself failed) and may legitimately page.
+          TS=$(printf '%s\n' "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -tA -f - 2>/dev/null) && TRC=0 || TRC=$?
+          TS=$(printf '%s' "$TS" | tr -d '\r\n')
+          if [ "$TRC" -ne 0 ] || ! printf '%s' "$TS" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$'; then
+            echo "::error::Could not capture a DB-side now() after the sentinel reset (psql exit $TRC, or unexpected format). cost_assert needs it to be run-bound."
+            exit 1
+          fi
+          echo "run_started_at=$TS" >> "$GITHUB_OUTPUT"
+          echo "Captured DB-side run start timestamp (value not printed)."
 
       - name: Dispatch ops-hub/ticket.triage via Inngest's Event API
         if: steps.guard.outputs.ready == 'true' && steps.reset.outcome == 'success'
@@ -534,65 +613,73 @@ jobs:
           fi
           echo "Sentinel ticket reached state='responded' — triage + respond + DB-state hops all completed."
 
-      - name: Assert a LangFuse trace exists for this run
+      # DO NOT RENAME this step: the streak step below matches its name by the
+      # prefix "Assert run-bound AI cost", and scripts/t98-gate.sh will too.
+      - name: Assert run-bound AI cost rows exist for the sentinel ticket (ADR-0012)
+        # A failure here fails the run (team-facing red) but is deliberately NOT
+        # referenced by any incident-open condition below (ADR-0012 condition 9).
         if: steps.guard.outputs.ready == 'true' && steps.poll.outcome == 'success'
-        id: langfuse
+        id: cost_assert
+        env:
+          RUN_STARTED_AT: ${{ steps.reset.outputs.run_started_at }}
+          COST_ASSERT_ATTEMPTS: "6"
+          COST_ASSERT_INTERVAL_SECONDS: "5"
         run: |
-          python3 - <<'PYEOF'
-          import base64, json, os, sys, urllib.request, urllib.error, urllib.parse
-          from datetime import datetime, timedelta, timezone
-
-          public_key = os.environ["LANGFUSE_PUBLIC_KEY"]
-          secret_key = os.environ["LANGFUSE_SECRET_KEY"]
-          tenant_id = os.environ["SYN_TENANT_ID"]
-          ticket_id = os.environ["SENTINEL_TICKET_ID"]
-
-          base_url = "https://us.cloud.langfuse.com"
-          # Reuses the exact auth/pagination/fields contract verify-agent-cost-feed.yml
-          # (T-58) already proved against real LangFuse Cloud data. Scoped to a tight
-          # lookback (this run's own dispatch) so a stale trace from a prior run can't
-          # produce a false pass.
-          from_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
-          auth = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
-
-          found = None
-          for trace_name in ("ticket-triage", "ticket-respond"):
-              params = {"name": trace_name, "fromTimestamp": from_ts, "page": "1", "limit": "20", "fields": "core,io,metrics"}
-              url = f"{base_url}/api/public/traces?{urllib.parse.urlencode(params)}"
-              req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      body = json.loads(resp.read().decode())
-              except urllib.error.HTTPError as e:
-                  print(f"::error::LangFuse API returned HTTP {e.code} for {trace_name}: {e.read().decode()[:300]}")
-                  sys.exit(1)
-              except Exception as e:
-                  print(f"::error::Request to LangFuse failed for {trace_name}: {e}")
-                  sys.exit(1)
-
-              for t in body.get("data", []):
-                  md = t.get("metadata") or {}
-                  if isinstance(md, dict) and md.get("tenant_id") == tenant_id and str(md.get("ticket_id")) == ticket_id:
-                      found = (trace_name, t.get("id"), t.get("timestamp"))
-                      break
-              if found:
-                  break
-
-          if not found:
-              print("::error::No ticket-triage/ticket-respond LangFuse trace found for this run's sentinel ticket in the last 20 minutes. The DB state advanced, but observability/tracing may be broken — investigate before treating this run as fully healthy.")
-              sys.exit(1)
-
-          name, trace_id, ts = found
-          # Print nothing but id/timestamps (R3c) — never ticket/draft content.
-          print(f"LangFuse trace confirmed: name={name} id={trace_id} timestamp={ts}")
-          PYEOF
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          # Logs are public: print ONLY pass/fail and row counts below.
+          if [ -z "${RUN_STARTED_AT:-}" ]; then
+            echo "::error::cost_assert: no run_started_at from the reset step (cannot bind the assertion to this run). Failing closed."
+            exit 1
+          fi
+          SQL="select
+                 count(*) filter (where trace_name = 'ticket-triage'),
+                 count(*) filter (where trace_name = 'ticket-respond'),
+                 count(*) filter (where trace_name = 'ticket-triage' and cost_source = 'litellm_header' and total_cost_usd is not null),
+                 count(*) filter (where trace_name = 'ticket-respond' and cost_source = 'litellm_header' and total_cost_usd is not null)
+               from agent_cost_events
+               where tenant_id = :'tid'::uuid
+                 and project_id = :'pid'::uuid
+                 and ticket_id = :'id'::uuid
+                 and synced_at > :'since'::timestamptz"
+          T_ANY=0; R_ANY=0; T_OK=0; R_OK=0
+          for i in $(seq 1 "$COST_ASSERT_ATTEMPTS"); do
+            OUT=$(printf '%s\n' "$SQL" \
+              | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -v tid="$SYN_TENANT_ID" -v pid="$SYN_PROJECT_ID" -v id="$SENTINEL_TICKET_ID" -v since="$RUN_STARTED_AT" -tA -F ' ' -f - 2>&1) && RC=0 || RC=$?
+            if [ "$RC" -ne 0 ]; then
+              # Never echo psql output (public logs); classify only.
+              if printf '%s' "$OUT" | grep -qi 'permission denied'; then
+                echo "::error::cost_assert FAILED: e2e_monitor lacks SELECT on agent_cost_events (migration 20261212130000 not applied?)."
+              else
+                echo "::error::cost_assert FAILED: the cost-row query errored (psql exit $RC)."
+              fi
+              exit 1
+            fi
+            LINE=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+ [0-9]+ [0-9]+ [0-9]+$' | tail -1 || true)
+            if [ -z "$LINE" ]; then
+              echo "::error::cost_assert FAILED: unexpected query output shape."
+              exit 1
+            fi
+            read -r T_ANY R_ANY T_OK R_OK <<< "$LINE"
+            echo "Attempt $i/$COST_ASSERT_ATTEMPTS: cost rows after run start: triage=$T_ANY respond=$R_ANY; with real cost: triage=$T_OK respond=$R_OK"
+            if [ "$T_OK" -ge 1 ] && [ "$R_OK" -ge 1 ]; then
+              echo "cost_assert PASS: ticket-triage rows=$T_OK, ticket-respond rows=$R_OK (run-bound, real cost)."
+              exit 0
+            fi
+            if [ "$i" -lt "$COST_ASSERT_ATTEMPTS" ]; then sleep "$COST_ASSERT_INTERVAL_SECONDS"; fi
+          done
+          if [ "$T_ANY" -ge 1 ] && [ "$R_ANY" -ge 1 ]; then
+            echo "::error::cost_assert FAILED: cost rows exist for this run (triage=$T_ANY respond=$R_ANY) but at least one lacks a real cost (cost_source not litellm_header, or NULL cost): the LiteLLM cost header was absent or rejected. Cost accounting is degraded; customers are not necessarily affected."
+          else
+            echo "::error::cost_assert FAILED: expected at least one ticket-triage AND one ticket-respond cost row newer than this run's start; found triage=$T_ANY respond=$R_ANY. The pipeline reached state='responded' but in-process cost capture did not record the calls. Cost accounting is broken; customers are not necessarily affected."
+          fi
+          exit 1
 
       - name: Determine consecutive-fail streak (read-only run-history lookback, T-113)
         id: streak
         # Same trigger condition as the old single "On failure" step (BC1's
         # `failure()` requirement carried forward — a bare if-expression is
         # implicitly ANDed with success() by GitHub Actions).
-        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure' || steps.langfuse.outcome == 'failure')
+        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -609,7 +696,20 @@ jobs:
           PREV=$(echo "$RUNS_JSON" | jq --arg cur "$RUN_ID" --arg ev "$EVENT" --arg cutoff "$CUTOFF" \
             '[.[] | select((.databaseId|tostring) != $cur and .status == "completed" and .event == $ev and .createdAt >= $cutoff)] | sort_by(.createdAt) | reverse | .[0:'"$NEED"']')
           PREV_COUNT=$(echo "$PREV" | jq 'length')
-          FAIL_COUNT=$(echo "$PREV" | jq '[.[] | select(.conclusion == "failure")] | length')
+          # ADR-0012 condition 9: a prior run whose ONLY failed step was cost_assert
+          # (accounting failure) must not count towards the customer-facing streak.
+          # Count a prior failure unless its failed-step set is exactly cost_assert.
+          FAIL_COUNT=0
+          for PREV_ID in $(echo "$PREV" | jq -r '.[] | select(.conclusion == "failure") | .databaseId'); do
+            # An API blip counts as a failure (the old behaviour), never a silent suppress.
+            PREV_JOBS=$(gh run view "$PREV_ID" --repo "${{ github.repository }}" --json jobs) || PREV_JOBS=""
+            COST_ONLY=$(echo "$PREV_JOBS" | jq '[.jobs[].steps[] | select(.conclusion == "failure") | .name] as $f | ($f | length) > 0 and ($f | all(startswith("Assert run-bound AI cost")))')
+            if [ "$COST_ONLY" = "true" ]; then
+              echo "  run $PREV_ID failed ONLY in cost_assert (accounting) — not counted towards the customer-facing streak."
+            else
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+            fi
+          done
 
           echo "Previous completed same-event runs considered (need $NEED): $PREV_COUNT. Of those, $FAIL_COUNT were failures."
           echo "$PREV" | jq -r '.[] | "  run \(.databaseId): conclusion=\(.conclusion) createdAt=\(.createdAt)"'
@@ -626,7 +726,7 @@ jobs:
         # BC1 fix carried forward: `failure()` is required here — see the
         # streak step's comment above for why a bare if-expression is not
         # enough.
-        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure' || steps.langfuse.outcome == 'failure') && steps.streak.outputs.threshold_met == 'true'
+        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure') && steps.streak.outputs.threshold_met == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -642,17 +742,21 @@ jobs:
         # threshold_met defaults to unset (not 'true') if the streak step
         # itself never ran or errored before writing its output — fail-safe:
         # an unset/'' value takes this branch, never the incident-open one.
-        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure' || steps.langfuse.outcome == 'failure') && steps.streak.outputs.threshold_met != 'true'
+        if: failure() && steps.guard.outputs.ready == 'true' && (steps.reset.outcome == 'failure' || steps.dispatch.outcome == 'failure' || steps.poll.outcome == 'failure') && steps.streak.outputs.threshold_met != 'true'
         run: |
           echo "::warning::T-98 downstream E2E monitor failed but the T-113 consecutive-fail threshold (FAIL_THRESHOLD=$FAIL_THRESHOLD) has not been met yet — self-clearing on the CUSTOMER-FACING status page only (no incident opened). This Actions run still fails red and GitHub's own failed-run-notification email still fires — team-facing detection is unchanged. If this repeats until $FAIL_THRESHOLD consecutive failures, the next run's run-history lookback will open a real incident."
           exit 1
 
       - name: On success — resolve any open incident from this monitor
-        if: steps.guard.outputs.ready == 'true' && steps.langfuse.outcome == 'success'
+        # Keyed off the POLL step (the customer-facing chain), not cost_assert, so an
+        # accounting failure cannot strand an open incident. !cancelled() (placed last,
+        # it also drops the implicit success()) lets this run even when cost_assert
+        # failed the job.
+        if: steps.guard.outputs.ready == 'true' && steps.poll.outcome == 'success' && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Downstream chain confirmed healthy end-to-end — resolving any open incident opened by this monitor."
+          echo "Downstream chain (reset -> dispatch -> poll to state='responded') confirmed healthy — resolving any open incident opened by this monitor."
           gh workflow run status-incident.yml --repo "${{ github.repository }}" --ref main \
             -f action=resolve \
             -f title="$INCIDENT_TITLE"
