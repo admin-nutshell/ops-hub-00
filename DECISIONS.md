@@ -10063,3 +10063,22 @@ staging, by someone with Coolify + Supabase SQL Editor access.
   merge; --admin was not used. The next live step (founder-gated) is the dashboard-auth live RLS
   workflow, INCONCLUSIVE until the QA account exists. → PR #611
 ```
+2026-12-12 [Coordinator] ADR-0012 (in-process AI cost capture) progress recorded: PRs #629
+  (capture code + migration 20261212120000, founder-applied and verified; Security Lead fixes:
+  unknown cost shown as $0, unbounded cost-regex exponent), #630 (T-60 RLS cost cases ran live and
+  passed), #631 (monitor reads a run-bound DB cost assertion instead of LangFuse; migration
+  20261212130000 gives e2e_monitor SELECT-only on the synthetic tenant's cost rows; role checks
+  (a)-(i) all passed live), #632 (t98-gate.sh treats a cost-assertion-only failure as a warning,
+  still fails closed on anything else) and #633 (header regex widened for long Python float
+  decimals; shape-only log for rejected values) all merged. Decisions and lessons: a cost_assert-only
+  failure turns the monitor run red but must not open the customer-facing incident; accepted
+  under-count (paid calls whose output is rejected are not costed); before any deliberate-failure
+  monitor test, check the run history for an earlier failure, because the failure streak counts
+  across manual and scheduled runs (test 1 opened a real public status incident for about 40
+  seconds, resolved via status-incident.yml). Production was promoted twice by the founder using
+  the human-only skip_t98_gate break-glass with the monitor intentionally off. The monitor schedule
+  stays disabled until a green live run and the founder's decision. Still open: check A for every
+  production alias incl. the fallback, ADR-0012 PR 4 (delete agent-cost-sync, which still fails
+  hourly until AGENT_COST_SYNC_ENABLED=false or deletion), old Inngest account and expired PAT
+  cleanup after about a day of clean production, confirming FreeScout no longer ingests info@
+  before retiring it, CI does not type-check web/. → FQ-83, docs/adr/0012-in-process-cost-capture.md
