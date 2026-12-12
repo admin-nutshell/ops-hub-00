@@ -1,6 +1,6 @@
 # ADR-0012 — Capture AI cost in-process (replace the LangFuse polling cost sync and the monitor's LangFuse check)
 
-- **Status:** Proposed (Tech Lead draft, 2026-12-12). Needs an independent Security Lead review before build, and one live verification (see Open questions).
+- **Status:** Proposed. Security Lead (Fable) review 2026-12-12: **Approve with conditions**; all 12 conditions are applied below (section "Security Lead conditions") and bind PR 2 and PR 3. One live verification is still required before build (see Open questions).
 - **Date:** 2026-12-12
 - **Author:** Tech Lead
 - **Deciders:** Founder (direction: "go ahead", 2026-12-12); Security Lead (review); Data Engineer (cost accounting, `agent_cost_events`); Production Manager (monitor T-98).
@@ -24,7 +24,7 @@
 
 ## Decision (proposed)
 
-1. After each LiteLLM completion in `ticket-triage`, `ticket-respond` and `kb-learn` (and later `fix-author`), read the per-request cost LiteLLM returns for that call (expected: the `x-litellm-response-cost` response header; fall back to computing from `usage` + the model's registered price only if absent) and insert one `agent_cost_events` row inside the same tenant-scoped transaction pattern the existing code uses (`set_config('app.current_tenant', ...)`, `app.current_project`). `langfuse_trace_id` stays populated when a trace exists, so existing views keep working; the unique key becomes the LiteLLM request id when there is no trace.
+1. After each LiteLLM completion in `ticket-triage`, `ticket-respond` and `kb-learn`  (`fix-author` is excluded: it is product-scoped with no tenant, `tenant_id` is NOT NULL here and `trace_name` is CHECK-limited; it needs a separate product-scoped schema decision), read the per-request cost LiteLLM returns for that call (expected: the `x-litellm-response-cost` response header; fall back to computing from `usage` + the model's registered price only if absent) and insert one `agent_cost_events` row inside the same tenant-scoped transaction pattern the existing code uses (`set_config('app.current_tenant', ...)`, `app.current_project`). `langfuse_trace_id` stays populated when a trace exists, so existing views keep working; the unique key becomes the LiteLLM request id when there is no trace.
 2. Failure to record cost **never fails the ticket pipeline** (best-effort, logged, counted); cost accounting must not become a new outage path.
 3. Remove `agent-cost-sync` (and its Inngest registration) once C is proven; until then keep it disabled by `AGENT_COST_SYNC_ENABLED=false` so it stops spending executions on a known-410 call.
 4. Replace the monitor's "Assert a LangFuse trace exists" step with "assert an `agent_cost_events` row exists for the sentinel ticket created during this run" (the monitor already has database access). Re-enable the T-98 schedule only after a green manual run.
@@ -50,3 +50,23 @@ PR 1: read-only probe of (1) and (2) via a one-off workflow. PR 2: capture code 
 ## Consequences
 
 Cost data becomes synchronous and exact per call; ~720 executions/month saved; the monitor stops depending on LangFuse. Cost: a small write on each LLM call path, and the dashboard's historical cost series has a gap from 2026-11-16 until C ships (backfill from LiteLLM spend logs is possible if its retention allows; not promised).
+
+## Security Lead conditions (binding; supersede any looser wording above)
+
+**Before PR 2 (capture code)**
+1. **Scope source.** The cost insert uses exactly the `tenantId`/`projectId` that scoped the ticket read in the same invocation, with `set_config(..., true)` inside an explicit transaction. Nothing from the LiteLLM response (headers, body, `model`) may influence scope.
+2. **Idempotency.** New nullable column (e.g. `litellm_request_id`) with its own unique index; do NOT overload `langfuse_trace_id`. Insert with `ON CONFLICT DO NOTHING`, never `DO UPDATE`. Validate the id (bounded length, `[A-Za-z0-9_-]`), else generate a UUID locally. One key per LLM call: a retried step that makes a new call is a new row (real spend). The old sync stays OFF while in-process capture is live (different keys for one call would double-count).
+3. **Migrations are part of this ADR** and are applied by the founder via the SQL editor (service_role is migrations only): the new key column + unique index; `langfuse_trace_id` nullability (or an "always populated" rule); a model column only if wanted (the table has none today, so "a model alias" in the data is a new column, not existing data); the `e2e_monitor` grant in condition 7.
+4. **Header parsing.** Strict decimal regex `^\d{1,6}(\.\d{1,12})?$`; explicit per-call ceiling (suggest $5, well under `numeric(12,6)`); an absent/rejected value must be distinguishable from a true zero (nullable cost or a `cost_source` column, plus a log line and a counter), never silently `0`. Any usage-times-price fallback uses a fixed allowlist keyed by OUR alias, never the response's `model` string. Never log full response headers.
+5. **Failure isolation.** The cost write runs in its OWN transaction on its OWN connection (never the state/audit transaction, whose abort would retry the step and duplicate the LLM call and the FreeScout note), inside a try/catch that cannot rethrow, awaited with hard bounds (`connectionTimeoutMillis`, `SET LOCAL statement_timeout`/`lock_timeout` about 2s), immediately after the LLM call returns and before `deliver()`. Unit tests must prove a throwing cost insert, and a hanging one, still leave the ticket at `triaged`/`responded` with exactly one FreeScout note.
+6. **PR 1 probe.** Must not put a new copy of any production LiteLLM key into CI (follow the established in-container pattern). Prints only: header present yes/no, the cost value, request-id shape; no Authorization header, no header dump. Checks every production alias including fallbacks and confirms cost is NON-ZERO (an unpriced alias returns 0). The health probe (`healthLitellmInternal.ts`) also spends and is documented as uncounted, by design.
+
+**Before PR 3 (monitor swap)**
+7. **Monitor credential.** Keep `e2e_monitor` (do not use `OPS_HUB_APP_LOGIN_URL`; rejected in T-98 SC1/A2). New migration: `grant select on agent_cost_events to e2e_monitor` + a SELECT-only policy hardcoded to the synthetic tenant/project (same shape as `tickets_select_e2e_monitor`). Extend `verify-e2e-monitor-role.yml` with a negative test (cannot read another tenant's cost rows, cannot write) and pass it before the swap. (The earlier wording "the monitor already has database access" was wrong for this table.)
+8. **Run-bound assertion.** The sentinel is ONE permanent ticket reset each run, so "a row exists" would be true forever. Require, for the sentinel ticket, a `ticket-triage` row and a `ticket-respond` row with a DB-set timestamp later than a `now()` captured from the database in the reset step (not the app-supplied `trace_timestamp`), and a real cost (not the "absent" marker). Print only pass/fail and the row count.
+9. **Incident behaviour.** A cost-row assertion failure fails the Actions run (team-facing red) but must NOT feed the customer-facing incident-open condition; only reset/dispatch/poll failures may. "Resolve open incident" keys off the poll step succeeding. If the founder wants cost failures on the public status page, that is a business decision for FOUNDER_QUEUE.md, not a default.
+10. **Re-prove the wiring.** Four `if:` expressions reference `steps.langfuse.outcome`; a renamed step id evaluates to empty silently (the BC1 bug class). After the rename: a manual `simulate-failure` run and a green live run before re-enabling the schedule. Remove `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` from this workflow's env.
+
+**Standing**
+11. Option D is not pre-approved and needs its own review if chosen. No backfill may infer or guess a tenant (spend logs carry no tenant attribution because we never sent any); unattributable history stays a documented gap.
+12. Extend the T-60 RLS integration test: an in-process insert with a mismatched GUC is rejected, and a second tenant cannot read the row.
