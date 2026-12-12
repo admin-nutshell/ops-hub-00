@@ -28,6 +28,22 @@ name: T-98 verify — e2e_monitor scope (dispositive negative tests)
 #       (proves WITH CHECK, not just USING, is enforced — the row is visible/
 #        writable via (c), but cannot be rewritten to escape its own scope)
 # (a)/(b)/(d) are the security proof; (c) alone is not evidence of scoping.
+#
+# ADR-0012 PR 3 (Security Lead condition 7) adds the agent_cost_events checks,
+# which must pass BEFORE monitor-e2e-pipeline.yml's cost_assert step is trusted
+# (they need supabase/migrations/20261212130000_adr0012_e2e_monitor_cost_select.sql
+# applied by the founder; until then (f)/(g)/(h) fail closed, by design):
+#   (e) SELECT on agent_cost_events outside the synthetic tenant/project -> 0 rows
+#       (query must SUCCEED: proves RLS filters rather than the grant missing;
+#        vacuous only if the table held no other-tenant rows, which it does not:
+#        it holds legacy prod rows)
+#   (f) SELECT on agent_cost_events in the synthetic scope             -> succeeds
+#   (g) INSERT / UPDATE / DELETE on agent_cost_events -> permission denied.
+#       Each uses `where false`/`select ... where false`, so even if a grant were
+#       wrongly present the statement is a no-op: this check can never write.
+#   (h) catalog check: has_table_privilege is true for SELECT and false for
+#       INSERT/UPDATE/DELETE/TRUNCATE
+# Logs are public: these checks print only counts and pass/fail.
 
 on:
   workflow_dispatch: {}
@@ -147,6 +163,89 @@ jobs:
           echo "$OUT" | grep -qi "row-level security\|violates row-level" || { echo "::error::(d) FAILED — non-zero exit but not an RLS-violation error; inspect output above."; exit 1; }
           echo "(d) PASS: tenant_id-escape UPDATE rejected by WITH CHECK — the row cannot be rewritten out of its own scope."
 
+      - name: (e) agent_cost_events SELECT outside the synthetic scope -> must return 0 rows (query must succeed)
+        id: check_e
+        continue-on-error: true
+        run: |
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          OUT=$(printf '%s\n' "select count(*) from agent_cost_events where tenant_id <> :'tid'::uuid or project_id <> :'pid'::uuid or tenant_id = :'prod_tid'::uuid" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -v tid="$SYN_TENANT_ID" -v pid="$SYN_PROJECT_ID" -v prod_tid="$PROD_TENANT_ID" -tA -f - 2>&1) && RC=0 || RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::(e) FAILED — the query errored (psql exit $RC). Expected a clean count: if this is permission denied, migration 20261212130000 is not applied yet. Failing closed."
+            exit 1
+          fi
+          COUNT=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1 || true)
+          if [ "$COUNT" != "0" ]; then
+            echo "::error::(e) FAILED — expected 0 cost rows outside the synthetic scope, got '${COUNT:-<unparseable>}'. e2e_monitor can see other tenants' cost rows. STOP — do not trust this role."
+            exit 1
+          fi
+          echo "(e) PASS: 0 agent_cost_events rows visible outside the synthetic tenant/project (RLS-blind, query succeeded)."
+
+      - name: (f) agent_cost_events SELECT in the synthetic scope -> must succeed
+        id: check_f
+        continue-on-error: true
+        run: |
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          OUT=$(printf '%s\n' "select count(*) from agent_cost_events where tenant_id = :'tid'::uuid and project_id = :'pid'::uuid" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -v tid="$SYN_TENANT_ID" -v pid="$SYN_PROJECT_ID" -tA -f - 2>&1) && RC=0 || RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::(f) FAILED — the synthetic-scope SELECT errored (psql exit $RC); the monitor could not run cost_assert. Failing closed."
+            exit 1
+          fi
+          COUNT=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1 || true)
+          if [ -z "$COUNT" ]; then
+            echo "::error::(f) FAILED — unparseable count."
+            exit 1
+          fi
+          echo "(f) PASS: synthetic-scope SELECT succeeded (rows=$COUNT)."
+
+      - name: (g) agent_cost_events INSERT/UPDATE/DELETE -> must be permission denied
+        id: check_g
+        continue-on-error: true
+        run: |
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          # Each statement is a guaranteed no-op if (wrongly) permitted (where false),
+          # so a failing check can never mutate anything. Privilege is checked before
+          # execution, so a missing grant errors even with `where false`.
+          check_denied() {
+            LABEL="$1"; STMT="$2"
+            OUT=$(printf '%s\n' "$STMT" \
+              | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -v tid="$SYN_TENANT_ID" -v pid="$SYN_PROJECT_ID" -tA -f - 2>&1) && RC=0 || RC=$?
+            if [ "$RC" -eq 0 ]; then
+              echo "::error::(g) FAILED — $LABEL on agent_cost_events was NOT rejected (a no-op here, but the grant exists). STOP — this role must not be able to write the cost table."
+              return 1
+            fi
+            if ! printf '%s' "$OUT" | grep -qi 'permission denied'; then
+              echo "::error::(g) FAILED — $LABEL errored but not with permission denied (a different error could mask the real test). psql exit $RC."
+              return 1
+            fi
+            echo "  $LABEL: permission denied (expected)."
+          }
+          FAIL=0
+          check_denied "INSERT" "insert into agent_cost_events (project_id, tenant_id, trace_name, trace_timestamp, litellm_request_id) select :'pid'::uuid, :'tid'::uuid, 'ticket-triage', now(), 'verify-never-written' where false" || FAIL=1
+          check_denied "UPDATE" "update agent_cost_events set total_cost_usd = total_cost_usd where false" || FAIL=1
+          check_denied "DELETE" "delete from agent_cost_events where false" || FAIL=1
+          if [ "$FAIL" -ne 0 ]; then exit 1; fi
+          echo "(g) PASS: INSERT, UPDATE and DELETE on agent_cost_events all rejected with permission denied."
+
+      - name: (h) catalog privilege check on agent_cost_events -> SELECT only
+        id: check_h
+        continue-on-error: true
+        run: |
+          echo "::add-mask::$E2E_MONITOR_DB_URL"
+          OUT=$(printf '%s\n' "select has_table_privilege('agent_cost_events','SELECT'), has_table_privilege('agent_cost_events','INSERT'), has_table_privilege('agent_cost_events','UPDATE'), has_table_privilege('agent_cost_events','DELETE'), has_table_privilege('agent_cost_events','TRUNCATE')" \
+            | psql "$E2E_MONITOR_DB_URL" -v ON_ERROR_STOP=1 -tA -F ' ' -f - 2>&1) && RC=0 || RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::(h) FAILED — the catalog query errored (psql exit $RC). Failing closed."
+            exit 1
+          fi
+          LINE=$(printf '%s\n' "$OUT" | grep -E '^[tf] [tf] [tf] [tf] [tf]$' | tail -1 || true)
+          if [ "$LINE" != "t f f f f" ]; then
+            echo "::error::(h) FAILED — expected privileges 'SELECT only' (t f f f f for SELECT INSERT UPDATE DELETE TRUNCATE), got '${LINE:-<unparseable>}'."
+            exit 1
+          fi
+          echo "(h) PASS: e2e_monitor holds SELECT only on agent_cost_events."
+
       - name: Summary + exit-criteria gate
         if: always()
         env:
@@ -154,6 +253,10 @@ jobs:
           B: ${{ steps.check_b.outcome }}
           C: ${{ steps.check_c.outcome }}
           D: ${{ steps.check_d.outcome }}
+          E: ${{ steps.check_e.outcome }}
+          F: ${{ steps.check_f.outcome }}
+          G: ${{ steps.check_g.outcome }}
+          H: ${{ steps.check_h.outcome }}
         run: |
           echo "============================================================"
           echo " T-98 — e2e_monitor scope verification"
@@ -162,13 +265,17 @@ jobs:
           echo " (b) INSERT into real prod tenant denied: $B"
           echo " (c) synthetic-tenant round trip         : $C"
           echo " (d) tenant_id-escape UPDATE denied       : $D"
+          echo " (e) cost rows outside synthetic scope = 0: $E"
+          echo " (f) synthetic-scope cost SELECT works    : $F"
+          echo " (g) cost table writes denied             : $G"
+          echo " (h) cost table privileges SELECT-only    : $H"
           echo ""
           FAIL=false
-          for outcome in "$A" "$B" "$C" "$D"; do
+          for outcome in "$A" "$B" "$C" "$D" "$E" "$F" "$G" "$H"; do
             [ "$outcome" = "success" ] || FAIL=true
           done
           if [ "$FAIL" = "true" ]; then
-            echo "::error::One or more checks did not pass. Do NOT enable monitor-e2e-pipeline.yml's schedule or trust this role until all four are green. Needs Security Lead re-review before relying on this credential."
+            echo "::error::One or more checks did not pass. Do NOT enable monitor-e2e-pipeline.yml's schedule or trust this role until all eight are green. Needs Security Lead re-review before relying on this credential."
             exit 1
           fi
-          echo "All four checks PASS. e2e_monitor's scope matches the design exactly — structurally blind to the real prod tenant on SELECT, cannot INSERT into it, can fully read/write its own synthetic-tenant sentinel ticket, and cannot rewrite that row's tenant_id to escape scope. Ready for Security Lead sign-off (T-90-style) before the schedule is trusted."
+          echo "All eight checks PASS. e2e_monitor's scope matches the design exactly — structurally blind to the real prod tenant on SELECT, cannot INSERT into it, can fully read/write its own synthetic-tenant sentinel ticket, cannot rewrite that row's tenant_id to escape scope, can only SELECT (never write) the cost table, and is blind to other tenants' cost rows. Ready for Security Lead sign-off (T-90-style) before the schedule is trusted."
