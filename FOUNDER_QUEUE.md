@@ -4,6 +4,19 @@
 
 ---
 
+## FQ-83 — AI cost sync has been broken since 2026-11-16 (LangFuse removed the endpoint it reads)
+
+**Filed:** 2026-12-12
+**Filed by:** Coordinator
+**Needs:** Information (non-blocking; no customer impact)
+**Context:** `agent-cost-sync` (hourly) fails with `LangFuse 410: Removed on 2026-11-16`. It reads `GET /api/public/traces`, which LangFuse Cloud removed. Replacement is `GET /api/public/v2/observations` (steps, not traces; cursor pagination, `fields=core,basic,usage`, per-trace cost = sum of observation `totalCost` grouped by `traceId`) or the v2 Metrics API. Open questions that need a read-only probe of the live account before coding: whether tenant/project metadata is returned per observation, and Basic vs Bearer auth (docs conflict). Cost figures in `agent_cost_events` have not updated since mid-November. The failing job wastes about 70 executions a day (~2k/month of 50k).
+**Options:** A) probe then migrate to v2 observations. B) migrate to the v2 Metrics API. C) pause the job until fixed.
+**Recommendation:** A, as its own PR with a security review; keep the job running meanwhile (cheap).
+**Deadline:** Non-blocking.
+**Notify:** Coordinator.
+
+---
+
 ## FQ-82 — Spam, bounces and auto-replies on helpdesk@ are not handled by ops-hub
 
 **Filed:** 2026-12-10
