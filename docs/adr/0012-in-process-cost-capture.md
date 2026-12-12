@@ -45,7 +45,7 @@
 
 ## Rollout
 
-PR 1: read-only probe of (1) and (2) via a one-off workflow. PR 2: capture code + tests + dual-write alongside the (disabled) sync. PR 3: monitor assertion swap, manual run, re-enable schedule. PR 4: delete `agent-cost-sync`. Each PR independently security-reviewed; none touches a prompt, so the eval gate is unaffected.
+PR 1: read-only probe of (1) and (2) via a one-off workflow. PR 2: capture code + tests + dual-write alongside the (disabled) sync. PR 3: monitor assertion swap, manual run, re-enable schedule. PR 4: delete `agent-cost-sync`. **PR 4 done (2026-12-12):** `src/inngest/agent-cost-sync.ts`, its tests, its registration in `src/index.ts` and the one-shot `provision-agent-cost-sync-env.yml` workflow are deleted. The `agent_cost_events` table, the `agent_cost_daily` view, the `unique(langfuse_trace_id)` column and the historical `langfuse_sync` rows are untouched (no migration). Inngest will show the old function as removed on its next sync. The `AGENT_COST_SYNC_ENABLED` env var is now unused and can be deleted from Coolify later. The failed-and-paid under-count below remains open. Each PR independently security-reviewed; none touches a prompt, so the eval gate is unaffected.
 
 ## Known under-count (accepted by Security Lead, PR 2 review 2026-12-12)
 

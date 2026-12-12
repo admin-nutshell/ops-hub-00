@@ -8,7 +8,6 @@ import { respondTicket } from "./inngest/ticket-respond";
 import { resolveTicket, sweepRespondedTickets } from "./inngest/ticket-resolve";
 import { sweepSlaBreaches } from "./inngest/sla-monitor";
 import { learnFromTicket } from "./inngest/kb-learn";
-import { syncAgentCosts } from "./inngest/agent-cost-sync";
 import { inspectRepo } from "./inngest/repo-inspect";
 import { detectVulnerabilities } from "./inngest/detect-vulnerabilities";
 import { authorFix } from "./inngest/fix-author";
@@ -33,7 +32,6 @@ const inngestHandler = serve({
     sweepRespondedTickets,
     sweepSlaBreaches,
     learnFromTicket,
-    syncAgentCosts,
     inspectRepo,
     detectVulnerabilities,
     authorFix,
