@@ -371,10 +371,11 @@ name: Monitor — Synthetic-ticket downstream E2E pipeline (T-98)
 #      the BC1 bug class; this PR greps for zero remaining references, but only
 #      a real run proves the incident wiring);
 #   4. a manual mode=live run is green, including cost_assert.
-#   5. scripts/t98-gate.sh must treat a run whose only failed steps match
+#   5. scripts/t98-gate.sh treats a run whose only failed steps match
 #      "Assert run-bound AI cost*" as a warning, not a failure (otherwise a
-#      cost-only red blocks prod promotion). Do not enable the schedule until
-#      that lands.
+#      cost-only red would block prod promotion). LANDED (follow-up PR to
+#      ADR-0012 PR 3; covered by scripts/t98-gate.test.sh). It matches this
+#      step's name by prefix, so do not rename the step.
 # Do not change the cron or enable the schedule from a PR.
 
 on:
