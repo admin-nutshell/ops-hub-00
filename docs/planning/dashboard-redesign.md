@@ -49,10 +49,17 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 5. **Autonomy dial + kill switch** (highest risk; independent security review, and an ADR first).
 6. **Audit viewer.**
 
-## 6. Decisions needed from the founder
+## 6. Founder decisions
 
-1. Is "products as the home screen, tickets as a secondary tab" right, or should tickets stay on the front page for now?
-2. Confirm: sign-in goes live before any new write screen (repo connect, autonomy dial).
-3. Confirm: no provider API-key entry in the dashboard (link to LiteLLM instead).
-4. Visual direction: keep the current look, or do you want a new visual style (colours, branding, logo)? If new, share any reference you like and we will design it separately from the structure above.
-5. Who else will use the dashboard (only you, or a team)? This sets how much role-based access we need.
+**Decided 2026-12-12:**
+1. **Products is the home screen; tickets move to a secondary tab.** Yes.
+2. **New visual style: yes.** Direction still to be chosen (see section 7).
+3. **Users: only the founder for now.** Role-based access is not needed yet; keep per-person sign-in (single user) and design roles later.
+
+**Still open (recommendations stand until the founder says otherwise):**
+- Sign-in goes live before any new write screen (repo connect, autonomy dial).
+- No provider API-key entry in the dashboard (link to LiteLLM instead).
+
+## 7. Visual direction (to decide next)
+
+Open questions: overall feel (calm/clinical vs. bold/dark "control room"), light or dark default, colour accent, and whether a logo/brand exists. Plan: produce 2-3 visual mock-ups of the Products home and the Fix review screen for the founder to choose between, then apply the chosen style to the rest.
