@@ -3,7 +3,8 @@ import type { Pool } from "pg";
 // Query layer for the ops dashboard's "agent cost" pillar (T-58 → T-59).
 // Reads from `agent_cost_daily` (a security_invoker view over
 // agent_cost_events — see migration 20260704010000_t58_agent_cost_eval_health.sql),
-// populated by the `agent-cost-sync` Inngest cron (src/inngest/agent-cost-sync.ts).
+// populated by in-process cost capture (src/inngest/cost-capture.ts, ADR-0012);
+// historical rows (to 2026-11-16) came from the removed LangFuse polling sync.
 //
 // Every query here is tenant/project-scoped via the same transaction-local RLS
 // GUC pattern used everywhere else in this codebase (ticket-triage.ts,

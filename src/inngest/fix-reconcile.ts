@@ -89,7 +89,8 @@ import { githubHeaders } from "../github/appAuth";
 // EXACTLY-ONE-ENVIRONMENT GATE: ops-hub-staging and ops-hub-prod share one
 // Supabase database and would both try to reconcile the same rows and make
 // the same duplicate GitHub API calls if both ran this cron — same fail-
-// closed-by-default reasoning as agent-cost-sync.ts's AGENT_COST_SYNC_ENABLED
+// closed-by-default reasoning as the former agent-cost-sync's gate (removed,
+// ADR-0012 PR 4)
 // gate. FIX_RECONCILE_ENABLED must be set to "true" on exactly one
 // environment's Coolify env vars.
 //

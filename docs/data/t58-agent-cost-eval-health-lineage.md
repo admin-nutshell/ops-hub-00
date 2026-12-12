@@ -15,6 +15,8 @@ and `kb-learn.ts` is wrapped in a `langfuse.trace({ name, metadata: { ticket_id,
 tenant_id } })` + `.generation(...)` (T-31, Sprint 3). LangFuse computes `totalCost` per trace
 from the model + token usage recorded on each generation.
 
+> **Superseded (ADR-0012, PR 4, 2026-12-12):** the LangFuse polling sync described below (`agent-cost-sync`, every 10 minutes / `AGENT_COST_SYNC_ENABLED`) has been deleted; LangFuse removed the traces API it read on 2026-11-16. Cost rows are now written in-process at call time by `src/inngest/cost-capture.ts`. Rows to 2026-11-16 are historical `langfuse_sync` data. This section is kept as history only. Known remaining gap: a call that was paid for but whose output was rejected is not recorded (see ADR-0012).
+
 ### Pipeline
 ```
 LiteLLM call (ticket-triage / ticket-respond / kb-learn)
