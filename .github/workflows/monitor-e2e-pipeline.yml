@@ -396,11 +396,17 @@ jobs:
           fi
 
           echo "Checking ops-hub-staging's ACTUAL container state via SSH (authoritative — not the Coolify status field; same technique as t107-check-staging-status.yml's 'AUTHORITATIVE container state' step)..."
-          OUT=$(ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
+          # stdout only decides RUNNING vs STOPPED. ssh's own stderr (e.g. the harmless
+          # "Warning: Permanently added ... to the list of known hosts") goes to a
+          # separate file: merging it into $OUT made every run look RUNNING
+          # (non-empty output), so the guard skipped every cycle (found 2026-12-12).
+          ERRF=$(mktemp)
+          OUT=$(ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o LogLevel=ERROR -o ConnectTimeout=10 \
             "haytham@${VPS_HOST}" \
-            "docker ps --filter name=${OPS_HUB_STAGING_UUID} --format '{{.Names}}'" 2>&1) && RC=0 || RC=$?
+            "docker ps --filter name=${OPS_HUB_STAGING_UUID} --format '{{.Names}}'" 2>"$ERRF") && RC=0 || RC=$?
           if [ "$RC" -ne 0 ]; then
             echo "$OUT"
+            cat "$ERRF"
             echo "::error title=T-111 SC7 guard: could not verify ops-hub-staging's state::SSH check failed (exit $RC). Fail-closed: this run cannot confirm ops-hub-staging is stopped, so it will NOT touch the sentinel ticket — proceeding blind would defeat the point of this guard. Deliberately a genuine job failure (not a quiet skip): unlike a transiently-running staging (self-resolving within minutes via main-deploy.yml's start-then-stop), an unreachable VPS/SSH path does not self-heal and could otherwise persist unnoticed, silently removing this monitor's downstream-chain coverage every 6 hours. No status-page incident opened by this step (SC8 is reserved for a confirmed downstream-chain break, not an SSH/VPS-reachability problem)."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
             exit 1
