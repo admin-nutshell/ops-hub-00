@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { createLazyPool } from "./utils";
 
 /**
@@ -15,7 +15,7 @@ import { createLazyPool } from "./utils";
  *     the ticket read). Nothing from the response (headers/body/model) is scope.
  *  2. Idempotency key = litellm_request_id (own unique index), ON CONFLICT DO
  *     NOTHING, never DO UPDATE. Id validated, else a local UUID.
- *  4. Strict cost parsing; absent/invalid/over-ceiling => NULL cost + cost_source
+ *  4. Strict cost parsing (decimal, optionally a bounded negative exponent such as 8.1e-05; the string is passed to Postgres as-is); absent/invalid/over-ceiling => NULL cost + cost_source
  *     marker + one log line + counter. Never a silent 0. Headers never dumped.
  *  5. Failure isolation: own pool, own connection, own transaction, hard time
  *     bounds, try/catch that cannot rethrow. recordLlmCost NEVER throws.
@@ -36,7 +36,7 @@ export const CALL_ID_HEADER = "x-litellm-call-id";
 
 /** Per-call ceiling in USD (ADR: well under numeric(12,6)). */
 export const COST_CEILING_USD = 5;
-const COST_RE = /^\d{1,6}(\.\d{1,12})?$/;
+const COST_RE = /^\d{1,6}(\.\d{1,12})?([eE]-\d{1,2})?$/;
 const CALL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** Overall wall-clock bound on the whole cost write (connect + queries). */
@@ -46,6 +46,7 @@ const COST_DB_TIMEOUT_MS = 2_000;
 
 export const costCaptureCounters = {
   recorded: 0,
+  duplicates: 0,
   costAbsent: 0,
   costInvalid: 0,
   writeFailures: 0,
@@ -53,6 +54,7 @@ export const costCaptureCounters = {
 
 export function _resetCostCaptureCounters(): void {
   costCaptureCounters.recorded = 0;
+  costCaptureCounters.duplicates = 0;
   costCaptureCounters.costAbsent = 0;
   costCaptureCounters.costInvalid = 0;
   costCaptureCounters.writeFailures = 0;
@@ -104,6 +106,25 @@ export function _resetCostPool(mock?: Pool): void {
   _costPool.reset(mock);
 }
 
+type ConnState = {
+  timedOut: boolean;
+  destroyOnRelease: boolean;
+  released: boolean;
+  client?: PoolClient;
+};
+
+function releaseConn(c: ConnState): void {
+  if (c.released || !c.client) return;
+  c.released = true;
+  c.client.release(c.destroyOnRelease || c.timedOut ? true : undefined);
+}
+
+/** Called by the timeout: destroy (release(true)) a connection that may be mid-query. */
+function destroyConn(c: ConnState): void {
+  c.destroyOnRelease = true;
+  releaseConn(c);
+}
+
 async function writeCostRow(p: {
   traceName: TraceName;
   tenantId: string;
@@ -112,15 +133,23 @@ async function writeCostRow(p: {
   requestId: string;
   cost: string | null;
   source: CostSource;
-}): Promise<void> {
+  /** Shared with the caller's timeout so a stuck connection is destroyed, never reused. */
+  conn: ConnState;
+}): Promise<"inserted" | "duplicate"> {
   const client = await getCostPool().connect();
+  p.conn.client = client;
+  if (p.conn.timedOut) {
+    // connect() resolved after the caller gave up: discard the connection untouched.
+    destroyConn(p.conn);
+    throw new Error("cost write abandoned before connect completed");
+  }
   try {
     await client.query("BEGIN");
     await client.query(`SET LOCAL statement_timeout = ${COST_DB_TIMEOUT_MS}`);
     await client.query(`SET LOCAL lock_timeout = ${COST_DB_TIMEOUT_MS}`);
     await client.query("SELECT set_config('app.current_tenant', $1, true)", [p.tenantId]);
     await client.query("SELECT set_config('app.current_project', $1, true)", [p.projectId]);
-    await client.query(
+    const res = await client.query(
       `INSERT INTO agent_cost_events
          (project_id, tenant_id, ticket_id, litellm_request_id, trace_name,
           total_cost_usd, cost_source, trace_timestamp)
@@ -129,15 +158,16 @@ async function writeCostRow(p: {
       [p.projectId, p.tenantId, p.ticketId, p.requestId, p.traceName, p.cost, p.source]
     );
     await client.query("COMMIT");
+    return res.rowCount === 0 ? "duplicate" : "inserted";
   } catch (err) {
     try {
       await client.query("ROLLBACK");
     } catch {
-      /* connection already broken; release below discards it */
+      p.conn.destroyOnRelease = true; // connection broken: discard it
     }
     throw err;
   } finally {
-    client.release();
+    releaseConn(p.conn);
   }
 }
 
@@ -162,7 +192,9 @@ export async function recordLlmCost(args: {
     }
     const requestId = validateCallId(args.llmCost?.rawCallId);
 
+    const conn: ConnState = { timedOut: false, destroyOnRelease: false, released: false };
     const work = writeCostRow({
+      conn,
       traceName: args.traceName,
       tenantId: args.tenantId,
       projectId: args.projectId,
@@ -173,13 +205,15 @@ export async function recordLlmCost(args: {
     });
     work.catch(() => {}); // a late rejection after the timeout won must not be unhandled
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`cost write exceeded ${COST_WRITE_TIMEOUT_MS}ms`)),
-        COST_WRITE_TIMEOUT_MS
-      );
+      timer = setTimeout(() => {
+        conn.timedOut = true;
+        destroyConn(conn);
+        reject(new Error(`cost write exceeded ${COST_WRITE_TIMEOUT_MS}ms`));
+      }, COST_WRITE_TIMEOUT_MS);
     });
-    await Promise.race([work, timeout]);
-    costCaptureCounters.recorded++;
+    const outcome = await Promise.race([work, timeout]);
+    if (outcome === "duplicate") costCaptureCounters.duplicates++;
+    else costCaptureCounters.recorded++;
   } catch (err) {
     costCaptureCounters.writeFailures++;
     console.warn(`[cost-capture] write failed for ${args.traceName}: ${String(err).slice(0, 200)}`);

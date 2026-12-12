@@ -23,13 +23,22 @@ import { makeClient, makePool } from "./helpers";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 describe("parseCostHeader", () => {
-  it.each(["0", "0.0", "0.000123", "0.123456789012", "1", "4.99", "5", "5.0"])(
-    "accepts %s within the ceiling",
-    (raw) => {
-      expect(Number(raw)).toBeLessThanOrEqual(COST_CEILING_USD);
-      expect(parseCostHeader(raw)).toEqual({ cost: raw, source: "litellm_header" });
-    }
-  );
+  it.each([
+    "0",
+    "0.0",
+    "0.000123",
+    "0.123456789012",
+    "1",
+    "4.99",
+    "5",
+    "5.0",
+    "1e-3",
+    "8.1e-05",
+    "2.5E-10",
+  ])("accepts %s within the ceiling", (raw) => {
+    expect(Number(raw)).toBeLessThanOrEqual(COST_CEILING_USD);
+    expect(parseCostHeader(raw)).toEqual({ cost: raw, source: "litellm_header" });
+  });
 
   it("treats a true zero as a real cost, not absent", () => {
     expect(parseCostHeader("0")).toEqual({ cost: "0", source: "litellm_header" });
@@ -41,8 +50,13 @@ describe("parseCostHeader", () => {
 
   it.each([
     "0x1f",
-    "1e-3",
     "1E3",
+    "1e+3",
+    "1e3",
+    "1e-",
+    "1e-123",
+    "1e--3",
+    "e-3",
     "-0.5",
     "-1",
     "+1",
@@ -58,6 +72,11 @@ describe("parseCostHeader", () => {
     "1234567", // 7 integer digits
   ])("malformed %j => NULL cost, source 'invalid'", (raw) => {
     expect(parseCostHeader(raw)).toEqual({ cost: null, source: "invalid" });
+  });
+
+  it("an exponent form is still subject to the ceiling", () => {
+    expect(parseCostHeader("9e-0")).toEqual({ cost: null, source: "invalid" });
+    expect(parseCostHeader("1e-3")).toEqual({ cost: "1e-3", source: "litellm_header" });
   });
 
   it("over the $5 ceiling => invalid", () => {
@@ -281,5 +300,49 @@ describe("recordLlmCost", () => {
     await vi.advanceTimersByTimeAsync(COST_WRITE_TIMEOUT_MS + 1);
     await expect(p).resolves.toBeUndefined();
     expect(costCaptureCounters.writeFailures).toBe(1);
+    // The stuck connection is destroyed (release(true)), not returned to the pool.
+    expect(client.release).toHaveBeenCalledTimes(1);
+    expect(client.release).toHaveBeenCalledWith(true);
+  });
+
+  it("a connect that resolves after the timeout is destroyed untouched", async () => {
+    vi.useFakeTimers();
+    const client = makeClient([]);
+    let resolveConnect!: (c: PoolClient) => void;
+    _resetCostPool({
+      connect: vi.fn(() => new Promise<PoolClient>((r) => (resolveConnect = r))),
+    } as unknown as Pool);
+    const p = recordLlmCost({
+      traceName: "kb-learn",
+      tenantId: "t",
+      projectId: "p",
+      ticketId: "k",
+    });
+    await vi.advanceTimersByTimeAsync(COST_WRITE_TIMEOUT_MS + 1);
+    await p;
+    resolveConnect(client);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.query).not.toHaveBeenCalled();
+    expect(client.release).toHaveBeenCalledWith(true);
+  });
+
+  it("an ON CONFLICT no-op (rowCount 0) counts as duplicate, not recorded", async () => {
+    const client = makeClient([]);
+    (client.query as ReturnType<typeof vi.fn>).mockImplementation((q: string) =>
+      Promise.resolve(
+        q.includes("INSERT INTO agent_cost_events") ? { rows: [], rowCount: 0 } : { rows: [] }
+      )
+    );
+    _resetCostPool(costPool(client));
+    await recordLlmCost({
+      traceName: "ticket-triage",
+      tenantId: "t",
+      projectId: "p",
+      ticketId: "k",
+      llmCost: { rawCost: "0.01", rawCallId: "dup-1" },
+    });
+    expect(costCaptureCounters.duplicates).toBe(1);
+    expect(costCaptureCounters.recorded).toBe(0);
+    expect(client.release).toHaveBeenCalledWith(undefined);
   });
 });

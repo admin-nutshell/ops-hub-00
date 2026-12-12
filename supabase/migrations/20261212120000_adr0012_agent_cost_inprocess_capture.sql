@@ -25,9 +25,9 @@
 -- inserts, so it passes. A mismatched GUC is rejected (see the T-60 integration test).
 -- No new grants are needed (ops_hub_app already has table-level INSERT).
 --
--- NOTE: agent_cost_daily (view) sums total_cost_usd; NULL-cost rows are ignored by
--- SUM, so they do not distort totals but are also not counted as spend. Surfacing
--- the count of unknown-cost rows in the view is a follow-up (not in this migration).
+-- agent_cost_daily (view) is recreated below with ONE appended column,
+-- unknown_cost_count, so readers can tell "all rows unknown" from a real $0.
+-- Existing columns, security_invoker, comment and grant are unchanged.
 
 alter table agent_cost_events
   add column if not exists litellm_request_id text;
@@ -44,25 +44,25 @@ alter table agent_cost_events alter column total_cost_usd drop default;
 
 do $$
 begin
-  if not exists (select 1 from pg_constraint where conname = 'agent_cost_events_cost_source_check') then
+  if not exists (select 1 from pg_constraint where conrelid = 'agent_cost_events'::regclass and conname = 'agent_cost_events_cost_source_check') then
     alter table agent_cost_events
       add constraint agent_cost_events_cost_source_check
       check (cost_source in ('litellm_header', 'absent', 'invalid', 'langfuse_sync'));
   end if;
 
-  if not exists (select 1 from pg_constraint where conname = 'agent_cost_events_cost_null_requires_marker_check') then
+  if not exists (select 1 from pg_constraint where conrelid = 'agent_cost_events'::regclass and conname = 'agent_cost_events_cost_null_requires_marker_check') then
     alter table agent_cost_events
       add constraint agent_cost_events_cost_null_requires_marker_check
       check (total_cost_usd is not null or cost_source in ('absent', 'invalid'));
   end if;
 
-  if not exists (select 1 from pg_constraint where conname = 'agent_cost_events_has_idempotency_key_check') then
+  if not exists (select 1 from pg_constraint where conrelid = 'agent_cost_events'::regclass and conname = 'agent_cost_events_has_idempotency_key_check') then
     alter table agent_cost_events
       add constraint agent_cost_events_has_idempotency_key_check
       check (langfuse_trace_id is not null or litellm_request_id is not null);
   end if;
 
-  if not exists (select 1 from pg_constraint where conname = 'agent_cost_events_litellm_request_id_format_check') then
+  if not exists (select 1 from pg_constraint where conrelid = 'agent_cost_events'::regclass and conname = 'agent_cost_events_litellm_request_id_format_check') then
     alter table agent_cost_events
       add constraint agent_cost_events_litellm_request_id_format_check
       check (litellm_request_id is null or litellm_request_id ~ '^[A-Za-z0-9_-]{1,128}$');
@@ -70,7 +70,24 @@ begin
 end
 $$;
 
+-- Keep security_invoker = true: LOAD-BEARING (see T-58 / T-60). New column appended LAST
+-- (CREATE OR REPLACE VIEW only permits appending columns).
+create or replace view agent_cost_daily
+  with (security_invoker = true) as
+select
+  project_id,
+  tenant_id,
+  trace_name,
+  date_trunc('day', trace_timestamp) as day,
+  count(*)            as event_count,
+  sum(total_cost_usd) as total_cost_usd,
+  count(*) filter (where total_cost_usd is null) as unknown_cost_count
+from agent_cost_events
+group by project_id, tenant_id, trace_name, date_trunc('day', trace_timestamp);
+
+grant select on agent_cost_daily to ops_hub_app;
+
 comment on column agent_cost_events.litellm_request_id is
   'ADR-0012: LiteLLM x-litellm-call-id (validated) or a locally generated UUID. Idempotency key for in-process rows.';
 comment on column agent_cost_events.cost_source is
-  'ADR-0012: provenance of total_cost_usd. litellm_header = parsed from x-litellm-response-cost; absent/invalid = header missing or rejected (cost is NULL, never 0); langfuse_sync = legacy poller rows.';
+  'ADR-0012: provenance of total_cost_usd (numeric(12,6): costs below $0.0000005 round to 0, so a sub-micro-dollar call stores a genuine-looking 0 with cost_source litellm_header). litellm_header = parsed from x-litellm-response-cost; absent/invalid = header missing or rejected (cost is NULL, never 0); langfuse_sync = legacy poller rows.';
