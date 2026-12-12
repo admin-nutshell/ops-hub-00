@@ -57,6 +57,18 @@ jobs:
           fi
           pnpm typecheck
 
+      # web/ (the dashboard) is a pnpm workspace member (pnpm-workspace.yaml), so
+      # the root install above already installed its deps from the shared
+      # pnpm-lock.yaml. The root tsconfig.json only includes src/**, so web/ is
+      # type-checked and linted separately here.
+      - name: Type check web/ (tsc --noEmit)
+        if: hashFiles('package.json') != ''
+        run: pnpm --filter ops-hub-dashboard typecheck
+
+      - name: Lint web/ (ESLint)
+        if: hashFiles('package.json') != ''
+        run: pnpm --filter ops-hub-dashboard lint
+
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
