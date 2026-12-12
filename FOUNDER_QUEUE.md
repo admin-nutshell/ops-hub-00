@@ -10,8 +10,9 @@
 **Filed by:** Coordinator
 **Needs:** Information (non-blocking; no customer impact)
 **Context:** `agent-cost-sync` (hourly) fails with `LangFuse 410: Removed on 2026-11-16`. It reads `GET /api/public/traces`, which LangFuse Cloud removed. Replacement is `GET /api/public/v2/observations` (steps, not traces; cursor pagination, `fields=core,basic,usage`, per-trace cost = sum of observation `totalCost` grouped by `traceId`) or the v2 Metrics API. Open questions that need a read-only probe of the live account before coding: whether tenant/project metadata is returned per observation, and Basic vs Bearer auth (docs conflict). Cost figures in `agent_cost_events` have not updated since mid-November. The failing job wastes about 70 executions a day (~2k/month of 50k).
-**Options:** A) probe then migrate to v2 observations. B) migrate to the v2 Metrics API. C) pause the job until fixed.
-**Recommendation:** A, as its own PR with a security review; keep the job running meanwhile (cheap).
+**Update 2026-12-12 (probe done):** v2 observations auth works but returned NO ticket-triage/ticket-respond data (even for the monitor's own successful test ticket); metrics v2 shows only litellm-*/health-check traces. A port is unsafe. The T-98 E2E monitor ALSO reads the removed endpoint, so it is DISABLED (guard bug fixed in PR #625; do not re-enable until ADR-0012 step 4 ships, or it opens false status-page incidents after 2 reds). **Decided direction (founder: go ahead): ADR-0012 — capture cost in-process from LiteLLM's per-request cost, no polling job.**
+**Options:** A) port to v2 observations (rejected). B) v2 Metrics API (rejected). C) in-process capture (chosen, proposed in ADR-0012). D) LiteLLM spend-log polling (fallback).
+**Recommendation:** C, built in 4 reviewed PRs; keep the failing sync disabled via AGENT_COST_SYNC_ENABLED=false meanwhile.
 **Deadline:** Non-blocking.
 **Notify:** Coordinator.
 
