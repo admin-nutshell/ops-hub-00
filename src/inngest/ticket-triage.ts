@@ -357,14 +357,15 @@ export const triageTicket = inngest.createFunction(
   triageTicketHandler
 );
 
-// Cron sweep: catches tickets that existed before T-22 deployed (or missed events).
+// Cron sweep (hourly, staggered; Inngest execution budget): catches tickets that existed before T-22 deployed (or missed events).
+// Real-time triage is event-driven (poller dispatch), so this is only a safety net.
 // Dispatches ops-hub/ticket.triage events so triageTicket handles each ticket
 // with its own retry budget and LangFuse trace.
 export const sweepNewTickets = inngest.createFunction(
   {
     id: "sweep-new-tickets",
     retries: 1,
-    triggers: [{ cron: "*/15 * * * *" }],
+    triggers: [{ cron: "10 * * * *" }],
   },
   async ({ step }: InngestCtx) => {
     const tickets = (await step.run("find-new-tickets", async () => {
