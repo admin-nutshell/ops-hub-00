@@ -90,7 +90,7 @@ export const sweepRespondedTickets = inngest.createFunction(
   {
     id: "sweep-responded-tickets",
     retries: 1,
-    triggers: [{ cron: "*/30 * * * *" }],
+    triggers: [{ cron: "40 * * * *" }],
   },
   async ({ step }: InngestCtx) => {
     const tickets = (await step.run("find-responded-tickets", async () => {
