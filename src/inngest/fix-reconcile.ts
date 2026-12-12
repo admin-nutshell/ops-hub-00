@@ -567,14 +567,14 @@ export async function reconcileOnce(
 
 type InngestCtx = Parameters<Parameters<typeof inngest.createFunction>[1]>[0];
 
-// Cron: every 15 minutes. See file header for the exactly-one-environment
+// Cron: every 30 minutes (:05/:35; Inngest execution budget). The 45-min abandon window still leaves headroom: a completed run resolves normally regardless of age. See file header for the exactly-one-environment
 // gate and why RECONCILE_PRODUCT_IDS must be set (defaults to the one pilot
 // product). One step.run wrapping the whole sweep — same granularity as
 // fix-author.ts's single "author-fix" step (a cron tick is naturally
 // re-runnable and every DB write here is already conditional/idempotent, so
 // there's no partial-progress case worth splitting into finer steps).
 export const fixReconcile = inngest.createFunction(
-  { id: "fix-reconcile", retries: 2, triggers: [{ cron: "*/15 * * * *" }] },
+  { id: "fix-reconcile", retries: 2, triggers: [{ cron: "5,35 * * * *" }] },
   async ({ step }: InngestCtx) => {
     if (process.env.FIX_RECONCILE_ENABLED !== "true") {
       return { resolved: 0, skipped: 0, errored: 0 };
