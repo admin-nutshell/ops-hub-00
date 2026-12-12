@@ -4,6 +4,15 @@ import { createLazyPool } from "./utils";
 
 type InngestCtx = Parameters<Parameters<typeof inngest.createFunction>[1]>[0];
 
+// !!! KEEP AGENT_COST_SYNC_ENABLED UNSET/false WHILE IN-PROCESS COST CAPTURE IS LIVE !!!
+// ADR-0012 (FQ-83): ticket-triage / ticket-respond / kb-learn now write their own
+// agent_cost_events rows synchronously (src/inngest/cost-capture.ts, keyed by
+// litellm_request_id). This poller keys the SAME spend by langfuse_trace_id, so
+// running both would DOUBLE-COUNT every call. It is also dead on arrival:
+// LangFuse removed GET /api/public/traces on 2026-11-16 (HTTP 410). The handler
+// below is a no-op unless AGENT_COST_SYNC_ENABLED === 'true' (default off).
+// Slated for deletion in ADR-0012 PR 4; do not re-enable and do not extend.
+
 // The three trace names emitted today (ticket-triage.ts, ticket-respond.ts,
 // kb-learn.ts) all use the identical trace-level metadata contract:
 //   langfuse.trace({ name, metadata: { ticket_id, project_id, tenant_id } })
@@ -223,23 +232,27 @@ export async function syncTraceName(
 // AGENT_COST_SYNC_ENABLED=true on exactly ONE ops-hub environment's Coolify
 // env vars (today: ops-hub-prod — same choice already made for
 // POLLING_ENABLED, see freescout-poller.ts).
+export async function syncAgentCostsHandler({
+  step,
+}: Pick<InngestCtx, "step">): Promise<{ synced: number }> {
+  if (process.env.AGENT_COST_SYNC_ENABLED !== "true") {
+    return { synced: 0 };
+  }
+
+  const fromTimestamp = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  let totalWritten = 0;
+
+  for (const name of TRACE_NAMES) {
+    const written = (await step.run(`sync-${name}`, () =>
+      syncTraceName(getPool(), name, fromTimestamp)
+    )) as number;
+    totalWritten += written;
+  }
+
+  return { synced: totalWritten };
+}
+
 export const syncAgentCosts = inngest.createFunction(
   { id: "agent-cost-sync", retries: 2, triggers: [{ cron: "20 * * * *" }] },
-  async ({ step }: InngestCtx) => {
-    if (process.env.AGENT_COST_SYNC_ENABLED !== "true") {
-      return { synced: 0 };
-    }
-
-    const fromTimestamp = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    let totalWritten = 0;
-
-    for (const name of TRACE_NAMES) {
-      const written = (await step.run(`sync-${name}`, () =>
-        syncTraceName(getPool(), name, fromTimestamp)
-      )) as number;
-      totalWritten += written;
-    }
-
-    return { synced: totalWritten };
-  }
+  async ({ step }: InngestCtx) => syncAgentCostsHandler({ step })
 );

@@ -6,6 +6,7 @@ import {
   fetchLangfuseTraces,
   syncTraceName,
   _resetPool,
+  syncAgentCostsHandler,
 } from "../agent-cost-sync";
 import { makeClient, makePool } from "./helpers";
 
@@ -317,4 +318,27 @@ describe("syncTraceName", () => {
     expect(written).toBe(2);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+});
+
+// ADR-0012: the legacy poller must stay inert while in-process capture is live.
+describe("syncAgentCostsHandler flag gate", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, "", "false", "TRUE", "1"])(
+    "is a no-op (no step, no fetch) when AGENT_COST_SYNC_ENABLED=%j",
+    async (val) => {
+      if (val === undefined) vi.stubEnv("AGENT_COST_SYNC_ENABLED", "");
+      else vi.stubEnv("AGENT_COST_SYNC_ENABLED", val);
+      const run = vi.fn();
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await syncAgentCostsHandler({ step: { run } } as never);
+      expect(result).toEqual({ synced: 0 });
+      expect(run).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      vi.unstubAllGlobals();
+    }
+  );
 });

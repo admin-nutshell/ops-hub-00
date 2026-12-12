@@ -2,6 +2,7 @@ import { Pool } from "pg";
 import { inngest } from "./client";
 import { langfuse } from "../langfuse";
 import { createLazyPool, escapeXml } from "./utils";
+import { readLlmCostHeaders, recordLlmCost, type LlmCostRaw } from "./cost-capture";
 import { resolveModelRouting, type ResolvedRouting } from "./modelRouting";
 
 type LearnEventData = {
@@ -135,6 +136,7 @@ export async function generateKbArticle(ticket: TicketRow, model?: string): Prom
     throw new Error(`LiteLLM ${resp.status}: ${text.slice(0, 200)}`);
   }
 
+  const costHeaders = readLlmCostHeaders(resp);
   const json = (await resp.json()) as {
     model?: string;
     choices: Array<{ message: { content: string } }>;
@@ -170,6 +172,7 @@ export async function generateKbArticle(ticket: TicketRow, model?: string): Prom
   return {
     title,
     body,
+    ...(costHeaders.llmCost && { _llmCost: costHeaders.llmCost }),
     // Store usage on the returned object for LangFuse recording below.
     ...(json.usage && {
       _promptTokens: json.usage.prompt_tokens,
@@ -234,6 +237,7 @@ export async function learnFromResolvedTicket(
     _promptTokens?: number;
     _completionTokens?: number;
     _model?: string;
+    _llmCost?: LlmCostRaw;
   };
   try {
     article = (await generateKbArticle(ticket, kbModel)) as typeof article;
@@ -261,6 +265,16 @@ export async function learnFromResolvedTicket(
       throw primaryErr;
     }
   }
+
+  // ADR-0012: record this call's cost (own pool/txn, never throws, bounded)
+  // BEFORE the kb_articles/audit_log write.
+  await recordLlmCost({
+    traceName: "kb-learn",
+    tenantId,
+    projectId,
+    ticketId,
+    llmCost: article._llmCost,
+  });
 
   generation?.end({
     output: { title: article.title, body: article.body },

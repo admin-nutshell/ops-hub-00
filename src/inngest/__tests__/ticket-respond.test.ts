@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { draftResponse, respondOneTicket, type FreeScoutDelivery } from "../ticket-respond";
 import { makeClient, makePool, mockFetchOk } from "./helpers";
+import { _resetCostPool } from "../cost-capture";
+
+// ADR-0012: keep the cost-capture pool inert in these suites (no real DB connect).
+beforeEach(() => {
+  _resetCostPool(makePool(makeClient([])));
+});
+afterEach(() => {
+  _resetCostPool();
+});
 
 /**
  * T-23 — ticket-respond unit tests.

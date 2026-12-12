@@ -2,6 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifyTicket, triageOneTicket, triageTicketHandler } from "../ticket-triage";
 import type { TriageResult } from "../ticket-triage";
 import { makeClient, makePool, mockFetchOk } from "./helpers";
+import { _resetCostPool } from "../cost-capture";
+
+// ADR-0012: keep the cost-capture pool inert in this suite (no real DB connect).
+beforeEach(() => {
+  _resetCostPool(makePool(makeClient([])));
+});
+afterEach(() => {
+  _resetCostPool();
+});
 
 /**
  * T-22 — ticket-triage unit tests.

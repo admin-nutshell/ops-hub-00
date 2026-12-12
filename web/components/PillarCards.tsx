@@ -69,21 +69,30 @@ export async function OpenTicketsCard() {
 
 export async function AgentCostCard() {
   try {
-    const totalUsd = await loadAgentCostTotal(30);
+    const cost = await loadAgentCostTotal(30);
+    const unknown = cost.unknownCostCount;
+    const noKnownCost = cost.allUnknown || cost.knownUsd === 0;
     return (
       <MetricCard
         label="Agent cost (30d)"
-        value={formatUsd(totalUsd)}
-        unit="USD"
-        tone={totalUsd === 0 ? "warn" : "neutral"}
+        value={cost.allUnknown ? "unknown" : formatUsd(cost.knownUsd)}
+        unit={cost.allUnknown ? undefined : "USD"}
+        tone={noKnownCost ? "warn" : "neutral"}
         sub={
-          totalUsd === 0 ? (
+          cost.allUnknown ? (
             <span>
-              $0 across all synced traces — known gap (T-58): LangFuse has no pricing entry
-              registered for the LiteLLM-routed model names yet, not zero real usage.
+              Cost not reported for {unknown} call(s) — shown as unknown, never as $0 (ADR-0012).
+            </span>
+          ) : cost.knownUsd === 0 ? (
+            <span>
+              $0 across known calls — may be an unpriced model, not zero real usage.
+              {unknown > 0 ? ` ${unknown} call(s) have unknown cost.` : ""}
             </span>
           ) : (
-            <span>Synced from LangFuse Cloud traces every 10 min (agent-cost-sync)</span>
+            <span>
+              Recorded per call from LiteLLM (ADR-0012)
+              {unknown > 0 ? ` · ${unknown} call(s) with unknown cost not included` : ""}
+            </span>
           )
         }
       />

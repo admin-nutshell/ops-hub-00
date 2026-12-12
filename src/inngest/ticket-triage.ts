@@ -4,6 +4,7 @@ import { STAGING_PROJECT_ID, STAGING_TENANT_ID } from "./freescout-poller";
 import { langfuse } from "../langfuse";
 import { createLazyPool, escapeXml, type Urgency, URGENCIES } from "./utils";
 import { resolveModelRouting, type ResolvedRouting } from "./modelRouting";
+import { readLlmCostHeaders, recordLlmCost, type LlmCostRaw } from "./cost-capture";
 
 type SweepRow = { id: string; project_id: string; tenant_id: string };
 
@@ -28,6 +29,8 @@ type ClassifyResult = {
   promptTokens?: number;
   completionTokens?: number;
   resolvedModel?: string;
+  /** ADR-0012: raw untrusted LiteLLM cost headers; absent when none were returned. */
+  llmCost?: LlmCostRaw;
 };
 
 export type TriageResult =
@@ -147,6 +150,7 @@ export async function classifyTicket(
     throw new Error(`LiteLLM ${resp.status}: ${text.slice(0, 200)}`);
   }
 
+  const costHeaders = readLlmCostHeaders(resp);
   const json = (await resp.json()) as {
     model?: string;
     choices: Array<{ message: { content: string } }>;
@@ -175,6 +179,7 @@ export async function classifyTicket(
       promptTokens,
       completionTokens,
       resolvedModel,
+      ...costHeaders,
     };
   } catch {
     return {
@@ -185,6 +190,7 @@ export async function classifyTicket(
       promptTokens,
       completionTokens,
       resolvedModel,
+      ...costHeaders,
     };
   }
 }
@@ -255,6 +261,16 @@ export async function triageOneTicket(
       throw primaryErr;
     }
   }
+
+  // ADR-0012: record this call's cost (own pool/txn, never throws, bounded) before
+  // any state/audit write. Scope = the tenant/project that scoped the ticket read.
+  await recordLlmCost({
+    traceName: "ticket-triage",
+    tenantId,
+    projectId,
+    ticketId,
+    llmCost: classification.llmCost,
+  });
 
   generation?.end({
     output: classification,
