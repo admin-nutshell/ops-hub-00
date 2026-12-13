@@ -4,6 +4,25 @@
 
 ---
 
+## FQ-84 — Staging dashboard basic-auth hash exposed in public Actions logs
+
+**Filed:** 2026-12-13
+**Filed by:** Coordinator (found by the Security Lead during the invite diagnosis)
+**Needs:** Authorization
+**Context:** `diagnose-dashboard-staging.yml` prints the app's decoded Traefik labels, including the basic-auth user name and an APR1-MD5 password hash, into public job logs (runs `30122055226` of 2026-07-24 and `29584777395` of 2026-07-17 are still retained; older runs were not checked). Shape was checked only, no value was read. While `DASHBOARD_AUTH=off`, basic auth is the only perimeter on the staging dashboard, including its write routes, and APR1-MD5 is cheap to crack offline. Unknown: whether the 2026-12-07 `apply-dashboard-basic-auth.yml` run changed the password (the two leaked values differ in length).
+**Options:** A: rotate the staging basic-auth password now, delete those run logs, and redact or retire the workflow / B (as decided): defer — keep the current password and leave the two run logs in place for now; keep the outer basic-auth lock (Option A for the browser pop-up) and deal with the exposure when basic auth is retired under ADR-0011 §6 / C (originally filed as B): delete the logs and fix the workflow only (accept the risk if the password already changed on 2026-12-07)
+**Recommendation (as filed):** A. Rotation is cheap and removes the doubt about whether the leaked hash is current.
+**Deadline:** today (met — decided same day)
+
+**Status:** Decided 2026-12-13: Option B (defer), revisit at basic-auth retirement.
+- **Founder decision (in chat, 2026-12-13):** do NOT rotate the staging shared basic-auth password and do NOT delete runs `30122055226` / `29584777395` now. Keep the outer basic-auth lock and retire it only when the ADR-0011 §6 "Basic-auth retirement" conditions are all met: MFA enforced, throttle verified live, the `off` value removed, e2e green on prod for 14 days, Security Lead sign-off, and a founder decision.
+- **Rationale:** the password is about 24 characters long (seen in the founder's screenshot of the field, length only), so an offline crack of the leaked hash is not realistic if the password is random. Risk accepted and deferred.
+- **Residual risk (accepted):** the hash exposure remains in the retained public logs until basic auth is retired or the password is rotated.
+- **Reconsider immediately if** the password is ever found to be weak, non-random, or reused anywhere else.
+- **Standing instruction:** `diagnose-dashboard-staging.yml` must still NOT be run — every run would publish the hash again. It stays unrun until it is redacted or retired.
+
+---
+
 ## FQ-83 — AI cost sync has been broken since 2026-11-16 (LangFuse removed the endpoint it reads)
 
 **Filed:** 2026-12-12
