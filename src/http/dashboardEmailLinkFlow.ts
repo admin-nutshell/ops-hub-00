@@ -277,6 +277,8 @@ export async function runSetPassword(
   try {
     member = await deps.checkMembershipEnsureProfile(gate.userId);
   } catch {
+    // Fixed shape, no details: otherwise this outcome is invisible in the logs.
+    deps.log("[dashboard-auth] membership check failed");
     await denyAndRevoke(deps, gate.userId, "membership_check_error");
     return { kind: "error", error: "unavailable" };
   }

@@ -340,6 +340,23 @@ describe("PR 4b: email links and set-password (N9)", () => {
     expect(body.indexOf("await originOk()")).toBeLessThan(body.indexOf("updateUser("));
   });
 
+  it("the set-password page always mounts the form so the action's answer is never discarded", () => {
+    const page = setPwPage();
+    // No server-side swap of the form for a bare message.
+    expect(page).toContain("<SetPasswordForm gateOk={gate.ok} />");
+    expect(page).not.toMatch(/gate\.ok \?/);
+    const form = read(join(APP, "(auth)", "auth", "set-password", "SetPasswordForm.tsx"));
+    expect(form).toContain("gateOk: boolean");
+    // The form is only usable when the gate passed and the action did not refuse.
+    expect(form).toContain('if (state.done === "no_access" || !gateOk) {');
+    expect(form.indexOf("!gateOk")).toBeLessThan(form.indexOf("<form action={action}"));
+    // The no-access message is a fixed string that says what happened in plain words.
+    const msg = actions().match(/const SETPW_NO_ACCESS =\s*"([^"]+)"/)?.[1] ?? "";
+    expect(msg).toMatch(/password is set/);
+    expect(msg).toMatch(/does not have access/);
+    expect(msg).toMatch(/Ask the owner/);
+  });
+
   it("after the password is set, membership is checked and the profile ensured", () => {
     const body = actions().slice(actions().indexOf("export async function setPassword("));
     expect(body).toMatch(
