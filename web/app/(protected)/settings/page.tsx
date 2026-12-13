@@ -21,7 +21,8 @@ export const dynamic = "force-dynamic";
 // Settings / write area (Sprint 7, T-75, ADR-0006). Sits behind the SAME
 // Traefik/Coolify Basic Auth perimeter as "/" (T-57) — nothing app-level
 // gates this route differently, by design (FQ-66/T-77: shared credential,
-// `audit_log.actor = "dashboard"`).
+// `audit_log.actor = "dashboard"` while DASHBOARD_AUTH=off; ADR-0011 PR 6:
+// `user:<uuid>` for a signed-in member under enforce).
 //
 // Three independent sections, each its own async Server Component (read) +
 // Client Component (the actual form) — same "one failing widget never blanks
