@@ -72,6 +72,39 @@ jobs:
           }
           # res <id> <PASS|FAIL|UNKNOWN|RECORDED> <detail>   (detail: no secrets)
           res() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RUNNER_TEMP/results.tsv"; }
+          # accesslog_on <flags-file>: any --accesslog flag other than =false is ON.
+          accesslog_on() {
+            grep -iE '^--accesslog' "$1" 2>/dev/null | grep -qviE '^--accesslog=false$'
+          }
+          # hits_total <file_configured 0|1> <hits_file_raw> <hits_out_raw> -> number or ERR
+          # A failed (non-numeric) read is an error, never zero (R2a).
+          hits_total() {
+            local fc="$1" hf="$2" ho="$3"
+            [[ "$ho" =~ ^[0-9]+$ ]] || { echo ERR; return; }
+            if [ "$fc" = 1 ]; then
+              [[ "$hf" =~ ^[0-9]+$ ]] || { echo ERR; return; }
+              echo $((hf + ho))
+            else
+              echo "$ho"
+            fi
+          }
+          # ctrl_ok <sent> <file_delta> <out_delta> <ctrl_marker_hits> -> 0|1
+          # Seen if every request we sent became a new access line, OR the control
+          # path itself was found in the log (needed under per-router accessLogs=false,
+          # where dashboard lines never appear but the coolify control request does).
+          ctrl_ok() {
+            if [ "$2" -ge "$1" ] || [ "$3" -ge "$1" ] || [ "$4" -gt 0 ]; then echo 1; else echo 0; fi
+          }
+          # p1_container <network_mode> <port_bindings_json> <network_ports_json> -> OK|FAIL|UNKNOWN (R2b)
+          p1_container() {
+            local mode="$1" pb="$2" np="$3" p1 p2
+            [[ "$mode" =~ ^[a-z0-9:_.-]+$ ]] || { echo UNKNOWN; return; }
+            [ "$mode" = "host" ] && { echo FAIL; return; }
+            p1=$(echo "$pb" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null)
+            p2=$(echo "$np" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null)
+            [[ "$p1" =~ ^[0-9]+$ ]] && [[ "$p2" =~ ^[0-9]+$ ]] || { echo UNKNOWN; return; }
+            if [ "$p1" != 0 ] || [ "$p2" != 0 ]; then echo FAIL; else echo OK; fi
+          }
           # c_verdict <ctrl_ok 0|1> <marker_matches> <state_dir>  -> "VERDICT|detail"
           # state_dir holds what Step A wrote. "Off by configuration" is only
           # accepted when the proxy flags were actually read (flags_read.txt=yes)
@@ -93,7 +126,7 @@ jobs:
             if [ "$(cat "$dir/flags_read.txt" 2>/dev/null)" = "yes" ] \
                && [ "$(cat "$dir/static_state.txt" 2>/dev/null)" = "none" ] \
                && [ -f "$dir/proxy_flags.txt" ] \
-               && ! grep -qiE '^--accesslog(=true)?$|^--accesslog\.' "$dir/proxy_flags.txt"; then
+               && ! accesslog_on "$dir/proxy_flags.txt"; then
               echo "PASS|no access-log flag on the proxy command line, no --configfile and no default static traefik file found, and no access lines observed; 0 marker matches. The static-config check covers /etc/traefik only. Control not applicable. Read together with P2. Re-run after any proxy or Traefik change."
               return
             fi
@@ -136,8 +169,8 @@ jobs:
 
             # N3: forwarded-header / proxy-protocol flags as their own row.
             FWD=$(echo "$FLAGS" | grep -iE 'forwardedheaders|proxyprotocol' || true)
-            if echo "$FWD" | grep -qiE 'proxyprotocol\.insecure=true'; then
-              res A7-forwarded FAIL "proxyprotocol.insecure=true: a client can forge its source address, rightmost X-Forwarded-For is NOT trustworthy (flags in the job log)"
+            if echo "$FWD" | grep -qiE 'proxyprotocol\.insecure(=true|=1)?$'; then
+              res A7-forwarded FAIL "proxyprotocol.insecure is enabled: a client can forge its source address, rightmost X-Forwarded-For is NOT trustworthy (flags in the job log)"
             elif [ -n "$FWD" ]; then
               res A7-forwarded RECORDED "forwardedheaders/proxyprotocol flags present (see job log): $(echo "$FWD" | tr '\n' ' ')"
             else
@@ -145,25 +178,25 @@ jobs:
             fi
 
             # N1: a static config file would make the flag-based verdict unsafe.
-            STATIC_N=$(r "docker exec ${PROXY_CONTAINER} sh -c 'ls /etc/traefik/traefik.y*ml /etc/traefik/traefik.toml 2>/dev/null | wc -l'" 2>/dev/null | tr -d '[:space:]')
+            STATIC_N=$(r "docker exec ${PROXY_CONTAINER} sh -c 'ls /etc/traefik/traefik.y*ml /etc/traefik/traefik.toml /traefik.y*ml /traefik.toml 2>/dev/null | wc -l'" 2>/dev/null | tr -d '[:space:]')
             if echo "$FLAGS" | grep -qiE '^--configfile'; then
               echo configfile > "$RUNNER_TEMP/static_state.txt"
               res A8-static-config RECORDED "a --configfile flag is set: static file config exists and was NOT read"
             elif echo "$STATIC_N" | grep -qE '^[0-9]+$'; then
               if [ "$STATIC_N" = 0 ]; then
                 echo none > "$RUNNER_TEMP/static_state.txt"
-                res A8-static-config RECORDED "no --configfile flag and no default /etc/traefik static file (elsewhere not checked)"
+                res A8-static-config RECORDED "no --configfile flag and no default static file in /etc/traefik or / (elsewhere not checked)"
               else
                 echo file > "$RUNNER_TEMP/static_state.txt"
-                res A8-static-config RECORDED "${STATIC_N} default static traefik file(s) exist in /etc/traefik and were NOT read"
+                res A8-static-config RECORDED "${STATIC_N} default static traefik file(s) exist and were NOT read"
               fi
             else
-              res A8-static-config UNKNOWN "could not list /etc/traefik in the proxy container"
+              res A8-static-config UNKNOWN "could not list the static config locations in the proxy container"
             fi
 
             if echo "$FLAGS" | grep -qiE '^--accesslog=false$'; then
               res A1-logging RECORDED "access logging explicitly OFF (--accesslog=false)"
-            elif echo "$FLAGS" | grep -qiE '^--accesslog(=true)?$|^--accesslog\.'; then
+            elif echo "$FLAGS" > "$RUNNER_TEMP/a1.tmp" && accesslog_on "$RUNNER_TEMP/a1.tmp"; then
               res A1-logging RECORDED "access logging ON"
             else
               res A1-logging RECORDED "no --accesslog flag found: OFF by default (a static traefik.yml, if any, was not read)"
@@ -271,24 +304,25 @@ jobs:
             exit 0
           fi
           echo "dashboard_running=yes" >> "$GITHUB_ENV"
-          BAD=0; CHECKED=0
+          BAD=0; UNK=0; CHECKED=0
           while IFS= read -r CN; do
             echo "$CN" | grep -qE '^[A-Za-z0-9_.-]+$' || continue
             CHECKED=$((CHECKED+1))
-            MODE=$(r "docker inspect ${CN} --format '{{.HostConfig.NetworkMode}}'" 2>/dev/null)
-            PB=$(r "docker inspect ${CN} --format '{{json .HostConfig.PortBindings}}'" 2>/dev/null)
-            NP=$(r "docker inspect ${CN} --format '{{json .NetworkSettings.Ports}}'" 2>/dev/null)
-            PUB1=$(echo "$PB" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null || echo "x")
-            PUB2=$(echo "$NP" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null || echo "x")
-            echo "container $CHECKED: network_mode=$MODE configured_host_bindings=$PUB1 live_host_bindings=$PUB2"
-            if [ "$MODE" = "host" ] || [ "$PUB1" != "0" ] || [ "$PUB2" != "0" ]; then BAD=1; fi
+            MODE=$(r "docker inspect ${CN} --format '{{.HostConfig.NetworkMode}}'" 2>/dev/null || true)
+            PB=$(r "docker inspect ${CN} --format '{{json .HostConfig.PortBindings}}'" 2>/dev/null || true)
+            NP=$(r "docker inspect ${CN} --format '{{json .NetworkSettings.Ports}}'" 2>/dev/null || true)
+            V=$(p1_container "$MODE" "$PB" "$NP")
+            echo "container $CHECKED: network_mode=${MODE:-unreadable} -> $V"
+            case "$V" in FAIL) BAD=1 ;; OK) ;; *) UNK=1 ;; esac
           done <<< "$NAMES"
           if [ "$CHECKED" = 0 ]; then
             res P1-no-host-port UNKNOWN "container names unreadable"
-          elif [ "$BAD" = 0 ]; then
-            res P1-no-host-port PASS "$CHECKED running container(s): network mode not host, 0 host port bindings (configured and live)"
+          elif [ "$BAD" = 1 ]; then
+            res P1-no-host-port FAIL "a dashboard container uses host networking or publishes a host port: TRUST_XFF must stay unset"
+          elif [ "$UNK" = 1 ]; then
+            res P1-no-host-port UNKNOWN "could not read network mode or port bindings for a dashboard container (read failed): not proof"
           else
-            res P1-no-host-port FAIL "a dashboard container uses host networking or publishes a host port (counts in the job log): TRUST_XFF must stay unset"
+            res P1-no-host-port PASS "$CHECKED running container(s): network mode readable and not host, 0 host port bindings (configured and live)"
           fi
 
       - name: TRUST_XFF precondition 2 - DNS goes straight to the Coolify server, no CDN or proxy
@@ -375,7 +409,8 @@ jobs:
           C2=$(code "https://${DASHBOARD_HOST}/auth/confirm?token_hash=REDACTCHECK${M}&type=invite")
           C3=$(code -H "Referer: https://example.invalid/REFCHECK${M}" "https://${DASHBOARD_HOST}/login")
           # N2: a control request that never touches a dashboard router.
-          CC=$(code "https://coolify.inatechshell.ca/CTRLCHECK${M}")
+          CTRL_HOST="${COOLIFY_BASE#https://}"; CTRL_HOST="${CTRL_HOST%%/*}"
+          CC=$(code "https://${CTRL_HOST}/CTRLCHECK${M}")
           echo "marker request HTTP codes: ${C1} ${C2} ${C3}; control request: ${CC}   (000 = no connection)"
           # N7: only codes a live dashboard (or its basic-auth gate) gives count.
           for c in "$C1" "$C2" "$C3"; do
@@ -395,23 +430,32 @@ jobs:
 
           # Control: every request we sent must show up as a new access line.
           # (More is fine: other traffic can only add lines.)
-          CTRL_FILE=0; CTRL_OUT=0; HITS_FILE=0; HITS_OUT=0
-          if [ -n "$LOGFILE" ] && [ -n "$BEFORE_FILE" ]; then
-            AFTER_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null || true)
-            echo "$AFTER_FILE" | grep -qE '^[0-9]+$' && CTRL_FILE=$((AFTER_FILE - BEFORE_FILE))
+          CTRL_FILE=0; HITS_FILE=""; CTRLHIT_FILE=0; FC=0
+          if [ -n "$LOGFILE" ]; then
+            FC=1
+            if [ -n "$BEFORE_FILE" ]; then
+              AFTER_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null || true)
+              echo "$AFTER_FILE" | grep -qE '^[0-9]+$' && CTRL_FILE=$((AFTER_FILE - BEFORE_FILE))
+            fi
             HITS_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -e REDACTCHECK${M} -e REFCHECK${M} ${LOGFILE} || true\"" 2>/dev/null || true)
-            echo "$HITS_FILE" | grep -qE '^[0-9]+$' || HITS_FILE=0
+            CTRLHIT_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -e CTRLCHECK${M} ${LOGFILE} || true\"" 2>/dev/null || true)
+            echo "$CTRLHIT_FILE" | grep -qE '^[0-9]+$' || CTRLHIT_FILE=0
           fi
-          CTRL_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -E '${ACCESS_RE}' || true" 2>/dev/null || true)
+          CTRL_OUT=$(r "out=\$(docker logs ${PROXY_CONTAINER} --since ${START} 2>&1) || exit 3; printf '%s\n' \"\$out\" | grep -c -E '${ACCESS_RE}' || true" 2>/dev/null || true)
           echo "$CTRL_OUT" | grep -qE '^[0-9]+$' || CTRL_OUT=0
-          HITS_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -e REDACTCHECK${M} -e REFCHECK${M} || true" 2>/dev/null || true)
-          echo "$HITS_OUT" | grep -qE '^[0-9]+$' || HITS_OUT=0
+          HITS_OUT=$(r "out=\$(docker logs ${PROXY_CONTAINER} --since ${START} 2>&1) || exit 3; printf '%s\n' \"\$out\" | grep -c -e REDACTCHECK${M} -e REFCHECK${M} || true" 2>/dev/null || true)
+          CTRLHIT_OUT=$(r "out=\$(docker logs ${PROXY_CONTAINER} --since ${START} 2>&1) || exit 3; printf '%s\n' \"\$out\" | grep -c -e CTRLCHECK${M} || true" 2>/dev/null || true)
+          echo "$CTRLHIT_OUT" | grep -qE '^[0-9]+$' || CTRLHIT_OUT=0
 
-          echo "requests sent: ${SENT}; new access-log lines: file=${CTRL_FILE} (file configured: $([ -n "$LOGFILE" ] && echo yes || echo no)), container output=${CTRL_OUT}"
-          echo "marker matches: file=${HITS_FILE} container-output=${HITS_OUT}"
-          TOTAL=$((HITS_FILE + HITS_OUT))
-          CTRL_OK=0
-          if [ "$CTRL_FILE" -ge "$SENT" ] || [ "$CTRL_OUT" -ge "$SENT" ]; then CTRL_OK=1; fi
+          echo "requests sent: ${SENT}; new access-log lines: file=${CTRL_FILE} (file configured: $([ "$FC" = 1 ] && echo yes || echo no)), container output=${CTRL_OUT}; control path seen: file=${CTRLHIT_FILE} output=${CTRLHIT_OUT}"
+          echo "marker matches: file=${HITS_FILE:-n/a} container-output=${HITS_OUT:-unreadable}"
+          # R2a: a failed marker read is an error, never "0 matches".
+          TOTAL=$(hits_total "$FC" "$HITS_FILE" "$HITS_OUT")
+          if [ "$TOTAL" = "ERR" ]; then
+            res C-markers UNKNOWN "could not read marker counts (an SSH/docker read failed): 0 would be a false answer"
+            exit 0
+          fi
+          CTRL_OK=$(ctrl_ok "$SENT" "$CTRL_FILE" "$CTRL_OUT" $((CTRLHIT_FILE + CTRLHIT_OUT)))
           OUT=$(c_verdict "$CTRL_OK" "$TOTAL" "$RUNNER_TEMP")
           res C-markers "${OUT%%|*}" "${OUT#*|}"
 
