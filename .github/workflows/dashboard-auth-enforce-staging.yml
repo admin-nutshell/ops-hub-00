@@ -1,0 +1,377 @@
+name: Dashboard auth enforce on STAGING (ADR-0011 step 6) -- env only, no restart
+
+# ADR-0011 §6 step 6 ("Staging set to `enforce`"), Production Manager. A
+# one-shot, founder-dispatched, STAGING-ONLY change of two Coolify env rows on
+# the staging dashboard app. It ONLY sets env. It does NOT restart, stop,
+# start or redeploy anything.
+#
+# *** A RESTART IS REQUIRED for the change to take effect. ***
+# DASHBOARD_AUTH is read by the running container, so the new value is live
+# only after the dashboard is restarted/redeployed. After this workflow goes
+# green, the founder runs the existing restart-dashboard-staging.yml
+# (stop + start) deliberately. Until then the old mode keeps running.
+#
+# Modes (dispatch input `mode`):
+#   enforce       Sets DASHBOARD_ALLOWED_ORIGINS=https://ops-dashboard-staging.inatechshell.ca
+#                 (non-secret; ADR §6 step 6 and the notes near ADR lines 440/484:
+#                 under `enforce` it is mandatory and unset means everything is
+#                 denied), then flips DASHBOARD_AUTH from `off` to `enforce`.
+#                 Needs the typed `confirm` input (below) and every precondition.
+#   rollback-off  Sets DASHBOARD_AUTH back to `off`. No confirmation needed
+#                 (it only restores the safe, basic-auth-protected state).
+#                 Leaves DASHBOARD_ALLOWED_ORIGINS alone (harmless under `off`:
+#                 the write guards already read it).
+#
+# FOUNDER GATE (same convention as start-ops-hub-staging.yml): `confirm` for
+# the enforce flip is a literal string that must be typed BY THE FOUNDER in the
+# GitHub Actions UI. It has no default. No agent may type or supply it, by
+# `gh workflow run -f confirm=...` or otherwise, and nothing may infer consent
+# from another agent's message. The T-107 incident is the reason.
+#
+# Refuses (nothing changed) unless, for `enforce`, ALL of these hold. Every
+# check is read-only and runs BEFORE the first write:
+#   1. Staging app identity: the pinned UUID's fqdn serves the staging host.
+#   2. Exactly ONE DASHBOARD_AUTH row exists (any scope) and it is `off`.
+#      Zero rows or two or more rows fail closed. This workflow NEVER deletes
+#      or creates the DASHBOARD_AUTH row: an unset DASHBOARD_AUTH means
+#      `enforce` (fail closed), so a delete-then-set window could flip a live
+#      app. It updates the single existing row in place.
+#   3. DASHBOARD_ALLOWED_ORIGINS has at most ONE row and, if present, it
+#      already equals the expected origin (a different value is drift: refuse
+#      and investigate; this workflow does not overwrite a different allowlist).
+#   4. DASHBOARD_PUBLIC_URL has exactly ONE row equal to the staging URL (the
+#      auth pages and every redirect are built from it).
+#   5. The latest COMPLETED run of check-supabase-auth-settings.yml succeeded
+#      and is no more than 48 hours old (the check runs daily).
+#   6. A founder membership row exists for the staging project. dashboard_members
+#      is RLS-scoped to (user, project), so a count needs the founder's user id:
+#      it comes from the GitHub secret DASHBOARD_FOUNDER_USER_ID (set by the
+#      founder with `gh secret set`; never a dispatch input, because this repo
+#      is public and run inputs are visible). Only the count is printed.
+#   7. The audit database login works (so the audit entry below can be written).
+#
+# Audit: after the change is verified, one audit_log row is written
+# (action dashboard.auth_mode_changed, actor github-actions:<dispatcher>,
+# payload = from/to mode, run id, restart_required). It records the change, not
+# secrets. If the row cannot be written the job goes red and says so (env was
+# already changed; record it by hand). In rollback-off mode an unavailable
+# database does NOT block the rollback: the env flip happens, a warning says the
+# audit row was not written.
+#
+# Hygiene: workflow_dispatch only (no pull_request/push trigger: PR #570
+# lesson); permissions contents:read + actions:read; concurrency group; Coolify
+# token only in a private header file, never in argv; prints HTTP codes, counts
+# and lengths, never a Coolify JSON body (GET /envs returns every value) and
+# never `set -x`.
+#
+# Rollback procedure: dispatch this workflow with mode=rollback-off, then run
+# restart-dashboard-staging.yml. Never delete the DASHBOARD_AUTH row.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "enforce (founder-confirmed) or rollback-off (back to off, no confirmation)"
+        type: choice
+        options: [enforce, rollback-off]
+        required: true
+      confirm:
+        description: >-
+          ENFORCE ONLY. The founder must type exactly:
+          enforce-dashboard-auth-on-staging
+          This turns on real sign-in for the staging dashboard (a restart is
+          still needed afterwards). Must be typed by the founder; never
+          self-supplied by an agent. Leave empty for rollback-off.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: dashboard-auth-enforce-staging
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  STAGING_DASHBOARD_UUID: "r14c3p7jzwo4wxyprd4yxyev"
+  STAGING_HOST: "ops-dashboard-staging.inatechshell.ca"
+  STAGING_PUBLIC_URL: "https://ops-dashboard-staging.inatechshell.ca"
+  EXPECTED_ORIGIN: "https://ops-dashboard-staging.inatechshell.ca"
+  CONFIRM_LITERAL: "enforce-dashboard-auth-on-staging"
+
+jobs:
+  flip:
+    name: Pre-check, set env (no restart), verify, audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODE: ${{ inputs.mode }}
+      CONFIRM_INPUT: ${{ inputs.confirm }}
+      TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      FOUNDER_USER_ID: ${{ secrets.DASHBOARD_FOUNDER_USER_ID }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DISPATCHER: ${{ github.actor }}
+      RUN_ID: ${{ github.run_id }}
+
+    steps:
+      - name: Validate mode and the founder confirmation
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] || { echo "::error::COOLIFY_API_TOKEN not set. Nothing was changed."; exit 1; }
+          case "$MODE" in
+            enforce)
+              if [ "$CONFIRM_INPUT" != "$CONFIRM_LITERAL" ]; then
+                echo "::error::Confirmation mismatch. The enforce flip must be confirmed by the founder typing the exact phrase in the GitHub UI; it must never be self-supplied or inferred. Nothing was changed."
+                exit 1
+              fi ;;
+            rollback-off) ;;
+            *) echo "::error::unknown mode '$MODE'. Nothing was changed."; exit 1 ;;
+          esac
+          echo "Mode: $MODE"
+
+      - name: Pre-check the staging app and its env rows (read-only)
+        run: |
+          set -euo pipefail
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H" /tmp/app.json /tmp/envs.json' EXIT
+          HTTP=$(curl -s --max-time 30 -o /tmp/app.json -w "%{http_code}" \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID")
+          echo "GET /applications/$STAGING_DASHBOARD_UUID -> HTTP $HTTP"
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read the staging dashboard app (HTTP $HTTP). Nothing was changed."; exit 1; }
+          if ! jq -e --arg h "$STAGING_HOST" '(.fqdn // "") | split(",") | map(sub("^https?://"; "") | sub("/$"; "")) | any(.[]; . == $h)' /tmp/app.json >/dev/null; then
+            echo "::error::app $STAGING_DASHBOARD_UUID does not serve $STAGING_HOST -- wrong app? Nothing was changed."
+            exit 1
+          fi
+          echo "identity OK: app serves $STAGING_HOST"
+
+          HTTP=$(curl -s --max-time 30 -o /tmp/envs.json -w "%{http_code}" \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read envs (HTTP $HTTP). Nothing was changed."; exit 1; }
+          jq -e 'type=="array"' /tmp/envs.json >/dev/null || { echo "::error::envs response is not a JSON array. Nothing was changed."; exit 1; }
+
+          # DASHBOARD_AUTH: exactly one row, any scope. Never created, never deleted here.
+          N=$(jq '[.[] | select(.key=="DASHBOARD_AUTH")] | length' /tmp/envs.json)
+          echo "existing DASHBOARD_AUTH rows (any scope): $N"
+          [ "$N" = "1" ] || { echo "::error::expected exactly 1 DASHBOARD_AUTH row, found $N. Fail closed: this workflow neither creates nor deletes that row (unset means enforce). Fix the duplicate/missing row by hand first. Nothing was changed."; exit 1; }
+          CUR=$(jq -r '.[] | select(.key=="DASHBOARD_AUTH") | .value' /tmp/envs.json)
+          if [ "$MODE" = "enforce" ]; then
+            [ "$CUR" = "off" ] || { echo "::error::DASHBOARD_AUTH is not 'off' (length ${#CUR}). Enforce only flips off -> enforce. Nothing was changed."; exit 1; }
+          else
+            case "$CUR" in off|enforce) ;; *) echo "::error::DASHBOARD_AUTH has an unexpected value (length ${#CUR}); refusing to touch it. Nothing was changed."; exit 1 ;; esac
+          fi
+          echo "DASHBOARD_AUTH current value: $CUR"
+
+          if [ "$MODE" = "enforce" ]; then
+            N=$(jq '[.[] | select(.key=="DASHBOARD_ALLOWED_ORIGINS")] | length' /tmp/envs.json)
+            echo "existing DASHBOARD_ALLOWED_ORIGINS rows (any scope): $N"
+            [ "$N" -le 1 ] || { echo "::error::$N DASHBOARD_ALLOWED_ORIGINS rows (duplicate). Fail closed; nothing was changed."; exit 1; }
+            if [ "$N" = "1" ]; then
+              V=$(jq -r '.[] | select(.key=="DASHBOARD_ALLOWED_ORIGINS") | .value' /tmp/envs.json)
+              if [ "$V" != "$EXPECTED_ORIGIN" ]; then
+                echo "::error::DASHBOARD_ALLOWED_ORIGINS exists with a different value (length ${#V}, expected ${#EXPECTED_ORIGIN}). That is drift; investigate rather than overwrite. Nothing was changed."
+                exit 1
+              fi
+              echo "DASHBOARD_ALLOWED_ORIGINS already equals the expected origin"
+            fi
+            N=$(jq '[.[] | select(.key=="DASHBOARD_PUBLIC_URL")] | length' /tmp/envs.json)
+            echo "existing DASHBOARD_PUBLIC_URL rows (any scope): $N"
+            [ "$N" = "1" ] || { echo "::error::DASHBOARD_PUBLIC_URL must exist exactly once on staging (found $N). Run provision-dashboard-auth-env.yml first. Nothing was changed."; exit 1; }
+            jq -e --arg u "$STAGING_PUBLIC_URL" '[.[] | select(.key=="DASHBOARD_PUBLIC_URL")] | .[0].value == $u' /tmp/envs.json >/dev/null \
+              || { echo "::error::DASHBOARD_PUBLIC_URL is not the expected staging URL. Nothing was changed."; exit 1; }
+            echo "DASHBOARD_PUBLIC_URL OK"
+          fi
+
+      - name: Precondition - latest check-supabase-auth-settings run passed (enforce only)
+        if: inputs.mode == 'enforce'
+        run: |
+          set -euo pipefail
+          gh run list --workflow check-supabase-auth-settings.yml --status completed --limit 1 \
+            --json conclusion,createdAt,databaseId > "$RUNNER_TEMP/chk.json"
+          [ "$(jq 'length' "$RUNNER_TEMP/chk.json")" = "1" ] || { echo "::error::no completed check-supabase-auth-settings run found. Dispatch it first. Nothing was changed."; exit 1; }
+          CONC=$(jq -r '.[0].conclusion' "$RUNNER_TEMP/chk.json")
+          CREATED=$(jq -r '.[0].createdAt' "$RUNNER_TEMP/chk.json")
+          AGE=$(( $(date +%s) - $(date -d "$CREATED" +%s) ))
+          echo "latest completed check run: conclusion=$CONC age_hours=$(( AGE / 3600 ))"
+          [ "$CONC" = "success" ] || { echo "::error::the latest Supabase Auth settings check did not pass ($CONC). Nothing was changed."; exit 1; }
+          [ "$AGE" -le 172800 ] || { echo "::error::the latest passing check is older than 48 hours. Dispatch check-supabase-auth-settings.yml and retry. Nothing was changed."; exit 1; }
+          echo "PASS Supabase Auth settings check is green and fresh"
+
+      - name: Load the audit DB login from Coolify (masked; non-fatal for rollback-off)
+        continue-on-error: ${{ inputs.mode == 'rollback-off' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H" /tmp/envs2.json' EXIT
+          HTTP=$(curl -s --max-time 30 -o /tmp/envs2.json -w "%{http_code}" \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read envs for the DB login (HTTP $HTTP)"; exit 1; }
+          LOGIN=$(jq -r '[.[] | select(.key=="OPS_HUB_APP_LOGIN_URL") | .value][-1] // empty' /tmp/envs2.json)
+          PID=$(jq -r '[.[] | select(.key=="POLLING_PROJECT_ID") | .value][-1] // empty' /tmp/envs2.json)
+          [ -n "$LOGIN" ] || { echo "::error::OPS_HUB_APP_LOGIN_URL absent on the staging dashboard"; exit 1; }
+          [ -n "$PID" ] || { echo "::error::POLLING_PROJECT_ID absent on the staging dashboard"; exit 1; }
+          DBPW_RAW=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(new URL(process.env.LOGIN).password) } catch { }')
+          [ -n "$DBPW_RAW" ] || { echo "::error::OPS_HUB_APP_LOGIN_URL is not a URL-form DSN with a password (cannot mask it; refusing)"; exit 1; }
+          DBPW_DEC=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(decodeURIComponent(new URL(process.env.LOGIN).password)) } catch { }')
+          echo "::add-mask::$DBPW_RAW"
+          [ -z "$DBPW_DEC" ] || echo "::add-mask::$DBPW_DEC"
+          echo "::add-mask::$LOGIN"
+          echo "::add-mask::$PID"
+          unset DBPW_RAW DBPW_DEC
+          { echo "OPS_HUB_APP_LOGIN_URL=$LOGIN"; echo "PROJECT_ID=$PID"; } >> "$GITHUB_ENV"
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+          # stderr discarded: a connection error can quote the DSN.
+          psql "$LOGIN" -X -q -t -A -c "select 1" >/dev/null 2>&1 \
+            || { echo "::error::cannot connect with the audit DB login (details withheld from the public log)"; exit 1; }
+          echo "DB_READY=true" >> "$GITHUB_ENV"
+          echo "DB login OK"
+
+      - name: Precondition - founder membership row exists for the staging project (enforce only; count only)
+        if: inputs.mode == 'enforce'
+        run: |
+          set -euo pipefail
+          [ -n "$FOUNDER_USER_ID" ] || { echo "::error::GitHub secret DASHBOARD_FOUNDER_USER_ID is not set (founder: gh secret set DASHBOARD_FOUNDER_USER_ID, the founder's auth user uuid). Nothing was changed."; exit 1; }
+          echo "::add-mask::$FOUNDER_USER_ID"
+          printf '%s' "$FOUNDER_USER_ID" | grep -Eqi '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+            || { echo "::error::DASHBOARD_FOUNDER_USER_ID is not a uuid. Nothing was changed."; exit 1; }
+          SQL_F="$RUNNER_TEMP/member-count.sql"
+          # Read-only; the RLS policy needs both GUCs and also hides disabled rows.
+          cat > "$SQL_F" <<'SQL'
+          begin read only;
+          \o /dev/null
+          select set_config('app.current_dashboard_user', :'uid', true),
+                 set_config('app.current_project', :'pid', true);
+          \o
+          select count(*) from public.dashboard_members;
+          rollback;
+          SQL
+          # stderr discarded (a connection error can quote the DSN).
+          OUT=$(psql "$OPS_HUB_APP_LOGIN_URL" -X -q -t -A -v ON_ERROR_STOP=1 \
+                  -v uid="$FOUNDER_USER_ID" -v pid="$PROJECT_ID" -f "$SQL_F" 2>/dev/null) \
+            || { rm -f "$SQL_F"; echo "::error::membership query failed (details withheld). Nothing was changed."; exit 1; }
+          rm -f "$SQL_F"
+          N=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
+          echo "active founder membership rows for the staging project: $N"
+          [ "$N" = "1" ] || { echo "::error::no active founder membership row for the staging project (count=$N). Run the bootstrap SQL first (ADR §2). Nothing was changed."; exit 1; }
+          echo "PASS founder membership exists"
+
+      - name: Set env (update in place; never delete DASHBOARD_AUTH; no restart)
+        run: |
+          set -euo pipefail
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H" /tmp/w_envs.json' EXIT
+          # Re-read right before writing and re-assert the pre-check (closes the
+          # window between the pre-check steps and this one).
+          HTTP=$(curl -s --max-time 30 -o /tmp/w_envs.json -w "%{http_code}" \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read envs before writing (HTTP $HTTP)"; exit 1; }
+          [ "$(jq '[.[] | select(.key=="DASHBOARD_AUTH")] | length' /tmp/w_envs.json)" = "1" ] \
+            || { echo "::error::DASHBOARD_AUTH row count changed since the pre-check; refusing"; exit 1; }
+          OROWS=$(jq '[.[] | select(.key=="DASHBOARD_ALLOWED_ORIGINS")] | length' /tmp/w_envs.json)
+          [ "$OROWS" -le 1 ] || { echo "::error::DASHBOARD_ALLOWED_ORIGINS duplicated since the pre-check; refusing"; exit 1; }
+          rm -f /tmp/w_envs.json
+
+          write_env() {
+            # $1 method (POST|PATCH), $2 key, $3 value. Prints HTTP code only.
+            local rc
+            rc=$(ENV_KEY="$2" ENV_VALUE="$3" jq -n '{key: env.ENV_KEY, value: env.ENV_VALUE}' \
+              | curl -s --max-time 30 -o /dev/null -w "%{http_code}" -X "$1" \
+                  -H @"$AUTH_H" -H "Content-Type: application/json" -H "Accept: application/json" \
+                  --data-binary @- "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+            echo "  $1 $2 (length ${#3}) -> HTTP $rc"
+            case "$rc" in 200|201) ;; *) echo "::error::$1 $2 failed (HTTP $rc). No further writes."; return 1 ;; esac
+          }
+
+          if [ "$MODE" = "enforce" ]; then
+            # Origins first: if this fails, DASHBOARD_AUTH has not been touched.
+            if [ "$OROWS" = "0" ]; then
+              write_env POST DASHBOARD_ALLOWED_ORIGINS "$EXPECTED_ORIGIN"
+            else
+              echo "  DASHBOARD_ALLOWED_ORIGINS already correct; not rewritten"
+            fi
+            write_env PATCH DASHBOARD_AUTH "enforce"
+          else
+            write_env PATCH DASHBOARD_AUTH "off"
+          fi
+
+      - name: Verify (exactly one row per key, expected values; no values printed)
+        run: |
+          set -euo pipefail
+          umask 077
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_H"
+          trap 'rm -f "$AUTH_H" /tmp/final.json' EXIT
+          HTTP=$(curl -s --max-time 30 -o /tmp/final.json -w "%{http_code}" \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$STAGING_DASHBOARD_UUID/envs")
+          [ "$HTTP" = "200" ] || { echo "::error::cannot read envs to verify (HTTP $HTTP)"; exit 1; }
+          if [ "$MODE" = "enforce" ]; then WANT="enforce"; else WANT="off"; fi
+          FAIL=0
+          N=$(jq '[.[] | select(.key=="DASHBOARD_AUTH")] | length' /tmp/final.json)
+          echo "DASHBOARD_AUTH rows (any scope): $N (expected 1)"
+          [ "$N" = "1" ] || { echo "::error::DASHBOARD_AUTH row count is $N"; FAIL=1; }
+          jq -e --arg w "$WANT" '[.[] | select(.key=="DASHBOARD_AUTH")] | .[0].value == $w' /tmp/final.json >/dev/null \
+            || { echo "::error::DASHBOARD_AUTH is not exactly '$WANT'"; FAIL=1; }
+          if [ "$MODE" = "enforce" ]; then
+            N=$(jq '[.[] | select(.key=="DASHBOARD_ALLOWED_ORIGINS")] | length' /tmp/final.json)
+            echo "DASHBOARD_ALLOWED_ORIGINS rows (any scope): $N (expected 1)"
+            [ "$N" = "1" ] || { echo "::error::DASHBOARD_ALLOWED_ORIGINS row count is $N"; FAIL=1; }
+            jq -e --arg u "$EXPECTED_ORIGIN" '[.[] | select(.key=="DASHBOARD_ALLOWED_ORIGINS")] | .[0].value == $u' /tmp/final.json >/dev/null \
+              || { echo "::error::DASHBOARD_ALLOWED_ORIGINS is not the expected origin"; FAIL=1; }
+          fi
+          [ "$FAIL" = "0" ] || { echo "::error::verification failed. If DASHBOARD_AUTH is not what you expect, check the Coolify row by hand; do NOT delete it (unset means enforce)."; exit 1; }
+          echo "VERIFIED: env is set. Nothing was restarted."
+
+      - name: Audit entry (audit_log row; no secrets)
+        run: |
+          set -euo pipefail
+          if [ "${DB_READY:-}" != "true" ]; then
+            if [ "$MODE" = "rollback-off" ]; then
+              echo "::warning::rollback-off applied, but the DB login was unavailable, so NO audit_log row was written. Record this change by hand (run $RUN_ID)."
+              exit 0
+            fi
+            echo "::error::env changed but no audit row could be written (DB not ready). Record this change by hand (run $RUN_ID)."
+            exit 1
+          fi
+          if [ "$MODE" = "enforce" ]; then FROM=off; TO=enforce; else FROM=enforce_or_off; TO=off; fi
+          PAYLOAD=$(jq -cn --arg from "$FROM" --arg to "$TO" --arg run "$RUN_ID" --arg mode "$MODE" \
+            '{from:$from, to:$to, mode:$mode, workflow:"dashboard-auth-enforce-staging", run_id:$run, target:"staging", restart_required:true}')
+          ACTOR="github-actions:${DISPATCHER}"
+          SQL_F="$RUNNER_TEMP/audit-insert.sql"
+          cat > "$SQL_F" <<'SQL'
+          insert into audit_log (project_id, tenant_id, actor, action, resource_type, resource_id, payload)
+          values (:'pid'::uuid, null, :'actor', 'dashboard.auth_mode_changed', 'dashboard_env', null, :'payload'::jsonb);
+          SQL
+          # stderr discarded (a connection error can quote the DSN).
+          if ! psql "$OPS_HUB_APP_LOGIN_URL" -X -q -v ON_ERROR_STOP=1 \
+                 -v pid="$PROJECT_ID" -v actor="$ACTOR" -v payload="$PAYLOAD" -f "$SQL_F" >/dev/null 2>&1; then
+            rm -f "$SQL_F"
+            echo "::error::env changed but the audit_log insert failed. Record this change by hand (run $RUN_ID)."
+            exit 1
+          fi
+          rm -f "$SQL_F"
+          echo "audit_log row written (dashboard.auth_mode_changed)"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "======================================================="
+          echo " mode=$MODE finished (see step results above)."
+          echo " ENV ONLY: nothing was restarted, stopped or redeployed."
+          echo " A RESTART IS REQUIRED for DASHBOARD_AUTH to take effect:"
+          echo "   run restart-dashboard-staging.yml (stop + start)."
+          echo " Rollback: dispatch this workflow with mode=rollback-off,"
+          echo "   then restart. Never delete the DASHBOARD_AUTH row."
+          echo "======================================================="
