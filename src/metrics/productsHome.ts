@@ -208,6 +208,23 @@ export function describeCostSummary(cost: CostSummaryInput, windowDays: number):
   };
 }
 
+/**
+ * Run the project-wide cost read, mapping a missing agent_cost_daily view
+ * (42P01) to `{ available: false }` so the tile can say "not available yet"
+ * instead of surfacing a database error. Every other error is rethrown.
+ * agentCost.ts itself is unchanged for its other callers.
+ */
+export async function readCostOrUnavailable(
+  read: () => Promise<CostSummaryInput>
+): Promise<{ available: true; cost: CostSummaryInput } | { available: false }> {
+  try {
+    return { available: true, cost: await read() };
+  } catch (err) {
+    if (isUndefinedTable(err)) return { available: false };
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Read: one summary per visible product
 // ---------------------------------------------------------------------------

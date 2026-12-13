@@ -10,13 +10,17 @@ import { useEffect, useState } from "react";
 const STORAGE_KEY = "oh-theme";
 
 export function ThemeToggle() {
-  const [dark, setDark] = useState(false);
+  // null until the mount effect has read the real theme: the server render and
+  // the first client render are identical (a neutral placeholder), so there is
+  // no hydration mismatch and no misleading "off" state for a dark-mode user.
+  const [dark, setDark] = useState<boolean | null>(null);
 
   useEffect(() => {
     setDark(document.documentElement.getAttribute("data-theme") === "dark");
   }, []);
 
   function toggle() {
+    if (dark === null) return;
     const next = !dark;
     setDark(next);
     if (next) document.documentElement.setAttribute("data-theme", "dark");
@@ -27,6 +31,18 @@ export function ThemeToggle() {
     } catch {
       // Storage blocked: the theme still switches for this page view.
     }
+  }
+
+  if (dark === null) {
+    return (
+      <button
+        type="button"
+        disabled
+        className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-border bg-surface px-3 text-[12.5px] font-[600] text-text hover:bg-surface-raised"
+      >
+        Dark mode
+      </button>
+    );
   }
 
   return (

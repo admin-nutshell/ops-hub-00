@@ -2,7 +2,11 @@ import Link from "next/link";
 import { Suspense } from "react";
 import { loadProductsHome, loadAgentCostTotal } from "../../lib/queries";
 import { DASHBOARD_VISIBLE_PRODUCT_IDS } from "../../lib/project";
-import { describeCostSummary, resolveSelectedProduct } from "../../../src/metrics/productsHome";
+import {
+  describeCostSummary,
+  readCostOrUnavailable,
+  resolveSelectedProduct,
+} from "../../../src/metrics/productsHome";
 import type { ProductHomeEntry, ProductSummary } from "../../../src/metrics/productsHome";
 import { MetricCard } from "../MetricCard";
 import { ErrorNote } from "../ErrorNote";
@@ -16,7 +20,18 @@ import { ProductSwitcher } from "./ProductSwitcher";
 // legacy dashboard's cost card (ADR-0012).
 async function ProjectCostTile() {
   try {
-    const cost = describeCostSummary(await loadAgentCostTotal(30), 30);
+    const result = await readCostOrUnavailable(() => loadAgentCostTotal(30));
+    if (!result.available) {
+      return (
+        <MetricCard
+          label="AI cost, last 30 days (whole project)"
+          value="—"
+          tone="neutral"
+          sub={<span>Not available yet in this environment.</span>}
+        />
+      );
+    }
+    const cost = describeCostSummary(result.cost, 30);
     return (
       <MetricCard
         label="AI cost, last 30 days (whole project)"
@@ -156,7 +171,7 @@ export async function ProductsHome({ requestedProduct }: { requestedProduct: str
       ) : (
         <section
           aria-label="Products"
-          className="grid grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-4"
+          className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-4"
         >
           {shown.map((product) => (
             <ProductCard key={product.productId} product={product} />

@@ -4,6 +4,7 @@ import {
   describeCostSummary,
   findingsTone,
   getProductsHome,
+  readCostOrUnavailable,
   resolveSelectedProduct,
   shapeFindingCounts,
   shapeFixAttemptCounts,
@@ -204,5 +205,30 @@ describe("getProductsHome", () => {
 
     const { pool: bad } = scriptedPool({ "FROM products": () => new Error("connection reset") });
     await expect(getProductsHome(bad, [A])).rejects.toThrow("connection reset");
+  });
+});
+
+describe("readCostOrUnavailable", () => {
+  it("returns the cost when the read succeeds", async () => {
+    const cost = { knownUsd: 1, unknownCostCount: 0, allUnknown: false };
+    await expect(readCostOrUnavailable(async () => cost)).resolves.toEqual({
+      available: true,
+      cost,
+    });
+  });
+  it("maps a missing view (42P01) to unavailable, never to zero", async () => {
+    const missing = Object.assign(new Error("relation does not exist"), { code: "42P01" });
+    await expect(
+      readCostOrUnavailable(async () => {
+        throw missing;
+      })
+    ).resolves.toEqual({ available: false });
+  });
+  it("rethrows every other error", async () => {
+    await expect(
+      readCostOrUnavailable(async () => {
+        throw new Error("connection reset");
+      })
+    ).rejects.toThrow("connection reset");
   });
 });
