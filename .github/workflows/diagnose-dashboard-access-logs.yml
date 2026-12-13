@@ -72,6 +72,33 @@ jobs:
           }
           # res <id> <PASS|FAIL|UNKNOWN|RECORDED> <detail>   (detail: no secrets)
           res() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RUNNER_TEMP/results.tsv"; }
+          # c_verdict <ctrl_ok 0|1> <marker_matches> <state_dir>  -> "VERDICT|detail"
+          # state_dir holds what Step A wrote. "Off by configuration" is only
+          # accepted when the proxy flags were actually read (flags_read.txt=yes)
+          # AND no static proxy config file was found (static_state.txt=none).
+          c_verdict() {
+            local ctrl_ok="$1" total="$2" dir="$3"
+            if [ "$ctrl_ok" = 1 ]; then
+              if [ "$total" = 0 ]; then
+                echo "PASS|control seen (all our requests reached the access log), 0 marker matches in both places. Read together with P2: only valid if P2 is PASS (no proxy in front re-logging or rewriting)."
+              else
+                echo "FAIL|${total} marker match(es): the query string or Referer IS being logged. Step B is required."
+              fi
+              return
+            fi
+            if [ "$total" != 0 ]; then
+              echo "FAIL|${total} marker match(es) although the control was not fully seen: logged"
+              return
+            fi
+            if [ "$(cat "$dir/flags_read.txt" 2>/dev/null)" = "yes" ] \
+               && [ "$(cat "$dir/static_state.txt" 2>/dev/null)" = "none" ] \
+               && [ -f "$dir/proxy_flags.txt" ] \
+               && ! grep -qiE '^--accesslog(=true)?$|^--accesslog\.' "$dir/proxy_flags.txt"; then
+              echo "PASS|no access-log flag on the proxy command line, no --configfile and no default static traefik file found, and no access lines observed; 0 marker matches. The static-config check covers /etc/traefik only. Control not applicable. Read together with P2. Re-run after any proxy or Traefik change."
+              return
+            fi
+            echo "UNKNOWN|the control was not fully seen (access logging on but buffered or elsewhere, buffer larger than the flush cap, or proxy flags/static config not readable): 0 matches proves nothing"
+          }
           LIB
           # shellcheck disable=SC1091
           . "$RUNNER_TEMP/lib.sh"
@@ -86,22 +113,53 @@ jobs:
       - name: Step A - proxy access-log configuration and Traefik version
         run: |
           set -uo pipefail
+          set +e
           . "$RUNNER_TEMP/lib.sh"
           if [ "${SSH_OK:-no}" != "yes" ]; then
-            for i in A1-logging A2-filepath A3-format A4-buffering A5-version; do res "$i" UNKNOWN "no SSH access to the Coolify host"; done
+            for i in A1-logging A2-filepath A3-format A4-buffering A5-version A7-forwarded A8-static-config; do res "$i" UNKNOWN "no SSH access to the Coolify host"; done
             exit 0
           fi
 
           CMD_JSON=$(r "docker inspect ${PROXY_CONTAINER} --format '{{json .Config.Cmd}}'" 2>/dev/null)
-          if ! echo "$CMD_JSON" | jq -e 'type=="array"' >/dev/null 2>&1; then
-            for i in A1-logging A2-filepath A3-format A4-buffering; do res "$i" UNKNOWN "could not read ${PROXY_CONTAINER} command line"; done
+          rm -f "$RUNNER_TEMP/flags_read.txt" "$RUNNER_TEMP/proxy_flags.txt" "$RUNNER_TEMP/static_state.txt"
+          if ! echo "$CMD_JSON" | jq -e 'type=="array" and length>0' >/dev/null 2>&1; then
+            for i in A1-logging A2-filepath A3-format A4-buffering A7-forwarded; do res "$i" UNKNOWN "could not read ${PROXY_CONTAINER} command line"; done
+            res A8-static-config UNKNOWN "could not read ${PROXY_CONTAINER} command line"
           else
             # Only access-log / forwarded-header flags are ever kept: the full
             # command line can hold an ACME email or other private values.
-            FLAGS=$(echo "$CMD_JSON" | jq -r '.[]? | select(test("^--(accesslog|entrypoints\\..*\\.(forwardedheaders|proxyprotocol))";"i"))')
+            FLAGS=$(echo "$CMD_JSON" | jq -r '.[]? | select(test("^--(accesslog|configfile|entrypoints\\..*\\.(forwardedheaders|proxyprotocol))";"i"))')
             echo "=== proxy flags (filtered to accesslog / forwardedheaders / proxyprotocol) ==="
             echo "${FLAGS:-(none)}"
             echo "$FLAGS" > "$RUNNER_TEMP/proxy_flags.txt"
+            echo yes > "$RUNNER_TEMP/flags_read.txt"
+
+            # N3: forwarded-header / proxy-protocol flags as their own row.
+            FWD=$(echo "$FLAGS" | grep -iE 'forwardedheaders|proxyprotocol' || true)
+            if echo "$FWD" | grep -qiE 'proxyprotocol\.insecure=true'; then
+              res A7-forwarded FAIL "proxyprotocol.insecure=true: a client can forge its source address, rightmost X-Forwarded-For is NOT trustworthy (flags in the job log)"
+            elif [ -n "$FWD" ]; then
+              res A7-forwarded RECORDED "forwardedheaders/proxyprotocol flags present (see job log): $(echo "$FWD" | tr '\n' ' ')"
+            else
+              res A7-forwarded RECORDED "no forwardedheaders/proxyprotocol flags on the command line (Traefik defaults)"
+            fi
+
+            # N1: a static config file would make the flag-based verdict unsafe.
+            STATIC_N=$(r "docker exec ${PROXY_CONTAINER} sh -c 'ls /etc/traefik/traefik.y*ml /etc/traefik/traefik.toml 2>/dev/null | wc -l'" 2>/dev/null | tr -d '[:space:]')
+            if echo "$FLAGS" | grep -qiE '^--configfile'; then
+              echo configfile > "$RUNNER_TEMP/static_state.txt"
+              res A8-static-config RECORDED "a --configfile flag is set: static file config exists and was NOT read"
+            elif echo "$STATIC_N" | grep -qE '^[0-9]+$'; then
+              if [ "$STATIC_N" = 0 ]; then
+                echo none > "$RUNNER_TEMP/static_state.txt"
+                res A8-static-config RECORDED "no --configfile flag and no default /etc/traefik static file (elsewhere not checked)"
+              else
+                echo file > "$RUNNER_TEMP/static_state.txt"
+                res A8-static-config RECORDED "${STATIC_N} default static traefik file(s) exist in /etc/traefik and were NOT read"
+              fi
+            else
+              res A8-static-config UNKNOWN "could not list /etc/traefik in the proxy container"
+            fi
 
             if echo "$FLAGS" | grep -qiE '^--accesslog=false$'; then
               res A1-logging RECORDED "access logging explicitly OFF (--accesslog=false)"
@@ -150,6 +208,7 @@ jobs:
       - name: Step A - per-router accessLogs label on the staging dashboard app
         run: |
           set -uo pipefail
+          set +e
           . "$RUNNER_TEMP/lib.sh"
           # 1) Labels stored in Coolify for the app (custom_labels, base64).
           HTTP=$(curl -s --max-time 30 -o "$RUNNER_TEMP/app.json" -w '%{http_code}' \
@@ -199,6 +258,7 @@ jobs:
       - name: TRUST_XFF precondition 1 - dashboard container publishes no host port
         run: |
           set -uo pipefail
+          set +e
           . "$RUNNER_TEMP/lib.sh"
           if [ "${SSH_OK:-no}" != "yes" ]; then
             res P1-no-host-port UNKNOWN "no SSH access to the Coolify host"
@@ -234,6 +294,7 @@ jobs:
       - name: TRUST_XFF precondition 2 - DNS goes straight to the Coolify server, no CDN or proxy
         run: |
           set -uo pipefail
+          set +e
           . "$RUNNER_TEMP/lib.sh"
           ip_re='^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+:[0-9a-fA-F:]+$'
           resolve() { # <name> -> IPs (A+AAAA), one per line; follows CNAMEs
@@ -284,6 +345,7 @@ jobs:
         if: ${{ inputs.run_marker_test }}
         run: |
           set -uo pipefail
+          set +e
           . "$RUNNER_TEMP/lib.sh"
           if [ "${SSH_OK:-no}" != "yes" ]; then
             res C-markers UNKNOWN "no SSH access to the Coolify host"; exit 0
@@ -296,7 +358,7 @@ jobs:
           BUF=0; [ -s "$RUNNER_TEMP/buffering.txt" ] && BUF=$(cat "$RUNNER_TEMP/buffering.txt")
           ACCESS_RE='(GET|POST|HEAD|PUT|DELETE|OPTIONS) /|RequestMethod'
 
-          START=$(r "date -u +%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)
+          START=$(r "date -u +%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || true)
           if ! echo "$START" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$'; then
             res C-markers UNKNOWN "could not read the server clock"; exit 0
           fi
@@ -304,7 +366,7 @@ jobs:
 
           BEFORE_FILE=""
           if [ -n "$LOGFILE" ]; then
-            BEFORE_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null)
+            BEFORE_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null || true)
             echo "$BEFORE_FILE" | grep -qE '^[0-9]+$' || BEFORE_FILE=""
           fi
 
@@ -312,45 +374,46 @@ jobs:
           C1=$(code "https://${DASHBOARD_HOST}/?token_hash=REDACTCHECK${M}")
           C2=$(code "https://${DASHBOARD_HOST}/auth/confirm?token_hash=REDACTCHECK${M}&type=invite")
           C3=$(code -H "Referer: https://example.invalid/REFCHECK${M}" "https://${DASHBOARD_HOST}/login")
-          echo "marker request HTTP codes: ${C1} ${C2} ${C3}   (000 = no connection)"
-          if [ "$C1$C2$C3" = "000000000" ]; then
-            res C-markers UNKNOWN "the marker requests could not reach the dashboard host"; exit 0
-          fi
+          # N2: a control request that never touches a dashboard router.
+          CC=$(code "https://coolify.inatechshell.ca/CTRLCHECK${M}")
+          echo "marker request HTTP codes: ${C1} ${C2} ${C3}; control request: ${CC}   (000 = no connection)"
+          # N7: only codes a live dashboard (or its basic-auth gate) gives count.
+          for c in "$C1" "$C2" "$C3"; do
+            case "$c" in 200|301|302|303|307|308|401) ;; *)
+              res C-markers UNKNOWN "unexpected HTTP code ${c} from the dashboard host (expected 200/3xx/401): the requests may not have reached the dashboard routers"
+              exit 0 ;;
+            esac
+          done
 
-          # Flush a buffered log: BUF plain requests (capped), then settle.
-          N=$((BUF > 200 ? 200 : BUF + 3))
+          # Flush a buffered log: BUF plain requests (capped at 200), then settle.
+          CAP=200
+          N=$((BUF > CAP ? CAP : BUF + 3))
           i=0; while [ "$i" -lt "$N" ]; do code "https://${DASHBOARD_HOST}/login" >/dev/null; i=$((i+1)); done
+          SENT=$((4 + N))   # 3 marker requests + 1 control + N flush requests; every one reaches Traefik and is logged
           sleep 6
+          [ "$BUF" -gt "$CAP" ] && echo "NOTE: bufferingsize ${BUF} is above the ${CAP}-request flush cap; the control will normally not be fully seen (UNKNOWN)."
 
+          # Control: every request we sent must show up as a new access line.
+          # (More is fine: other traffic can only add lines.)
           CTRL_FILE=0; CTRL_OUT=0; HITS_FILE=0; HITS_OUT=0
           if [ -n "$LOGFILE" ] && [ -n "$BEFORE_FILE" ]; then
-            AFTER_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null)
+            AFTER_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null || true)
             echo "$AFTER_FILE" | grep -qE '^[0-9]+$' && CTRL_FILE=$((AFTER_FILE - BEFORE_FILE))
-            HITS_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -e REDACTCHECK${M} -e REFCHECK${M} ${LOGFILE} || true\"" 2>/dev/null)
+            HITS_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -e REDACTCHECK${M} -e REFCHECK${M} ${LOGFILE} || true\"" 2>/dev/null || true)
             echo "$HITS_FILE" | grep -qE '^[0-9]+$' || HITS_FILE=0
           fi
-          CTRL_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -E '${ACCESS_RE}' || true" 2>/dev/null)
+          CTRL_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -E '${ACCESS_RE}' || true" 2>/dev/null || true)
           echo "$CTRL_OUT" | grep -qE '^[0-9]+$' || CTRL_OUT=0
-          HITS_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -e REDACTCHECK${M} -e REFCHECK${M} || true" 2>/dev/null)
+          HITS_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -e REDACTCHECK${M} -e REFCHECK${M} || true" 2>/dev/null || true)
           echo "$HITS_OUT" | grep -qE '^[0-9]+$' || HITS_OUT=0
 
-          echo "positive control: new access-log lines in file=${CTRL_FILE:-0} (file configured: $([ -n "$LOGFILE" ] && echo yes || echo no)), in container output=${CTRL_OUT}"
+          echo "requests sent: ${SENT}; new access-log lines: file=${CTRL_FILE} (file configured: $([ -n "$LOGFILE" ] && echo yes || echo no)), container output=${CTRL_OUT}"
           echo "marker matches: file=${HITS_FILE} container-output=${HITS_OUT}"
           TOTAL=$((HITS_FILE + HITS_OUT))
-          if [ "${CTRL_FILE:-0}" -gt 0 ] || [ "$CTRL_OUT" -gt 0 ]; then
-            if [ "$TOTAL" = 0 ]; then
-              res C-markers PASS "control seen (file +${CTRL_FILE:-0}, output +${CTRL_OUT} access lines), 0 marker matches in both places"
-            else
-              res C-markers FAIL "${TOTAL} marker match(es) (file ${HITS_FILE}, output ${HITS_OUT}): the query string or Referer IS being logged. Step B is required."
-            fi
-          elif [ "$TOTAL" != 0 ]; then
-            res C-markers FAIL "${TOTAL} marker match(es) although no control lines counted: logged"
-          elif grep -qiE '^--accesslog=false$' "$RUNNER_TEMP/proxy_flags.txt" 2>/dev/null \
-               || ! grep -qiE '^--accesslog' "$RUNNER_TEMP/proxy_flags.txt" 2>/dev/null; then
-            res C-markers PASS "access logging is off by configuration and no access lines were observed; 0 marker matches (control not applicable). Re-run after any proxy or Traefik change."
-          else
-            res C-markers UNKNOWN "logging is configured on but no new access lines appeared (buffering or a different destination?): 0 matches proves nothing"
-          fi
+          CTRL_OK=0
+          if [ "$CTRL_FILE" -ge "$SENT" ] || [ "$CTRL_OUT" -ge "$SENT" ]; then CTRL_OK=1; fi
+          OUT=$(c_verdict "$CTRL_OK" "$TOTAL" "$RUNNER_TEMP")
+          res C-markers "${OUT%%|*}" "${OUT#*|}"
 
       - name: Job summary
         if: always()
@@ -369,7 +432,8 @@ jobs:
             fi
             echo
             echo "RECORDED = a plain fact for the go-live evidence (runbook section 2 Step A), not a pass/fail."
-            echo "Not verified here: Step B (any change), the prod dashboard host, a static traefik.yml, a proxy sitting upstream of the server's own IP, and DNS as seen from outside GitHub's network."
+            echo "Not verified here: Step B (any change), the prod dashboard host, a static proxy config outside /etc/traefik, a proxy sitting upstream of the server's own IP, DNS as seen from outside GitHub's network, and that other containers on the coolify Docker network can reach the dashboard directly and forge the header (P1 only proves no host port)."
+            echo "A C-markers PASS counts only together with P2 = PASS."
             echo "**TRUST_XFF=rightmost needs both P1 and P2 = PASS. Anything else: leave DASHBOARD_TRUST_XFF unset.**"
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/results.tsv" 2>/dev/null || true
