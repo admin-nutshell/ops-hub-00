@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { AuthThrottle, emailKey, resetBucketKey, resetEmailKey } from "../authThrottle";
+import {
+  AuthThrottle,
+  DEFAULT_LIMITS,
+  emailKey,
+  resetBucketKey,
+  resetEmailKey,
+} from "../authThrottle";
 import {
   FORGOT_MIN_DURATION_MS,
   runChangePassword,
@@ -199,19 +205,25 @@ describe("runChangePassword", () => {
     const down = await run({ status: 503 });
     expect(down.r).toEqual({ kind: "error", error: "unavailable" });
     // A failed update never revokes anything or claims a change.
+    expect(down.audits).toEqual([
+      ["auth.password_change_refused", USER, { reason: "update_unavailable" }],
+    ]);
     for (const x of [reauth, other, down]) {
       expect(x.revoked).toBe(false);
       expect(x.audits.some((a) => a[0] === "auth.password_change")).toBe(false);
     }
   });
 
-  it("a thrown updateUser is 'unavailable'", async () => {
-    const { deps } = changeDeps({
+  it("a thrown updateUser is 'unavailable' and is audited (a lost response may still have changed it)", async () => {
+    const { deps, audits } = changeDeps({
       updatePassword: async () => {
         throw new Error("network");
       },
     });
     expect(await runChangePassword(deps, input())).toEqual({ kind: "error", error: "unavailable" });
+    expect(audits).toEqual([
+      ["auth.password_change_refused", USER, { reason: "update_unavailable" }],
+    ]);
   });
 
   it("reports honestly when the other sessions could not be confirmed revoked", async () => {
@@ -334,7 +346,8 @@ describe("runForgotPassword (no account-existence oracle)", () => {
       const sleeps: number[] = [];
       const queued: Array<() => Promise<void>> = [];
       const audits: Audit[] = [];
-      const throttle = new AuthThrottle();
+      // The throttle runs on the SAME fake clock as the flow.
+      const throttle = new AuthThrottle(DEFAULT_LIMITS, () => t);
       const deps: ForgotPasswordDeps = {
         // Supabase "takes" supabaseMs of the shared fake clock, but only once
         // the background task runs, which is after the answer is decided.
@@ -353,8 +366,9 @@ describe("runForgotPassword (no account-existence oracle)", () => {
         background: (task) => void queued.push(task),
       };
       const r = await runForgotPassword(deps, { email: EMAIL, ipKey: "ip:1.1.1.1" });
-      // The answer is already decided; the slot is still held; nothing ran yet.
-      expect(throttle.inFlight()).toBeGreaterThan(0);
+      // The answer is already decided; the count is already recorded and no slot
+      // is held (R1); the background work has not run yet.
+      expect(throttle.inFlight()).toBe(0);
       expect(audits).toEqual([]);
       for (const task of queued) await task();
       expect(throttle.inFlight()).toBe(0);
@@ -363,6 +377,68 @@ describe("runForgotPassword (no account-existence oracle)", () => {
     expect(seen[1]).toEqual(seen[0]);
     expect(seen[2]).toEqual(seen[0]);
     expect(seen[0]).toEqual([{ kind: "accepted" }, [FORGOT_MIN_DURATION_MS]]);
+  });
+
+  it("R1: the throttle's own timestamps (email lock, IP window) do not depend on Supabase's answer time or outcome", async () => {
+    const IP = "ip:1.1.1.1";
+    const outcomes: Array<[string, number, () => Promise<{ error: unknown }>]> = [];
+    for (const ms of [0, 3000, 9000]) {
+      outcomes.push([`ok ${ms}`, ms, async () => ({ error: null })]);
+      outcomes.push([
+        `429 ${ms}`,
+        ms,
+        async () => ({ error: { status: 429, code: "over_email_send_rate_limit" } }),
+      ]);
+      outcomes.push([
+        `throw ${ms}`,
+        ms,
+        async () => {
+          throw new Error("network");
+        },
+      ]);
+    }
+    const seen: Array<{ label: string; v: unknown }> = [];
+    for (const [label, ms, outcome] of outcomes) {
+      let t = 7_000;
+      const t0 = t;
+      const queued: Array<() => Promise<void>> = [];
+      // One failure locks the address and fills the IP cap, so both timestamps
+      // are observable through check().
+      const throttle = new AuthThrottle(
+        { ...DEFAULT_LIMITS, emailFreeFailures: 1, ipMaxFailures: 1 },
+        () => t
+      );
+      const deps: ForgotPasswordDeps = {
+        sendReset: async () => {
+          t += ms; // Supabase "takes" ms of the shared clock, in the background
+          return outcome();
+        },
+        audit: async () => undefined,
+        throttle,
+        log: () => undefined,
+        now: () => t,
+        sleep: async (n) => void (t += n),
+        background: (task) => void queued.push(task),
+      };
+      await runForgotPassword(deps, { email: EMAIL, ipKey: IP });
+      // Absolute offsets from t0, so a later clock reading cannot hide a difference.
+      const probe = () => {
+        const email = throttle.check(resetEmailKey(EMAIL), "ip:elsewhere");
+        const ip = throttle.check(resetEmailKey("someone@else.example"), resetBucketKey(IP));
+        expect(email.allowed).toBe(false);
+        expect(ip.allowed).toBe(false);
+        return [
+          (email as { retryAfterMs: number }).retryAfterMs + (t - t0),
+          (ip as { retryAfterMs: number }).retryAfterMs + (t - t0),
+        ];
+      };
+      const before = probe();
+      for (const task of queued) await task();
+      const after = probe();
+      expect(after).toEqual(before);
+      seen.push({ label, v: after });
+    }
+    for (const x of seen) expect(x, x.label).toEqual({ label: x.label, v: seen[0].v });
   });
 
   it("gives the identical answer, duration and audit shape for every Supabase outcome", async () => {

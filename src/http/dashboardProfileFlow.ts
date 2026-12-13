@@ -163,7 +163,13 @@ export async function runChangePassword(
     const f = signInErrorLogFields(updateError);
     deps.log("[dashboard-auth] credential update failed: status " + f.status + " code " + f.code);
     const kind = classifyPasswordUpdateError(updateError);
-    if (kind === "unavailable") return { kind: "error", error: "unavailable" };
+    if (kind === "unavailable") {
+      // A lost response may still have changed the password: never unaudited.
+      await deps.audit("auth.password_change_refused", input.userId, {
+        reason: "update_unavailable",
+      });
+      return { kind: "error", error: "unavailable" };
+    }
     if (kind === "password") return { kind: "error", error: "rejected" };
     const code = (updateError as { code?: unknown }).code;
     const reason = code === "reauthentication_needed" ? "reauth_needed" : "update_refused";
@@ -294,7 +300,14 @@ export async function runForgotPassword(
     return { kind: "throttled" };
   }
   const email = input.email;
-  // The slot stays reserved (in flight) until the background task settles it.
+  // Record the count NOW, at admission, before any Supabase call (R1). If it
+  // were recorded when the background task finishes, the throttle's own
+  // timestamps (an email lock's `lockedUntil`, an IP window's start) would
+  // carry Supabase's answer time, which differs for a known and an unknown
+  // address, and the moment a lock lifts would reveal which one it was. The
+  // caps still hold: the count exists before the call. It also means no
+  // in-flight slot can leak if the background task never runs.
+  deps.throttle.settle(eKey, ipKey, "failure");
   const task = async (): Promise<void> => {
     try {
       let sendError: unknown = null;
@@ -318,9 +331,6 @@ export async function runForgotPassword(
       });
     } catch {
       // Nothing here may escape: an unhandled rejection would end the process.
-    } finally {
-      // Every admitted request counts: each one is a Supabase call and maybe a mail.
-      deps.throttle.settle(eKey, ipKey, "failure");
     }
   };
   try {

@@ -194,11 +194,11 @@ export async function triggerFixAuthorRequest(rawPayload: unknown, origin: Reque
 export async function writeDisplayName(rawPayload: unknown, origin: RequestOriginInfo) {
   await assertMember();
   assertTrustedOrigin(origin);
-  const scope = requireScope();
   const gate = await requireMember();
   if (gate.kind !== "member") {
     throw new SettingsWriteError("the profile needs a signed-in member", 403);
   }
+  const scope = requireScope();
   if (
     typeof rawPayload !== "object" ||
     rawPayload === null ||

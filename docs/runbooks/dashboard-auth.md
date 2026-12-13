@@ -12,6 +12,8 @@ Nothing in this runbook needs a secret in chat, a file or a workflow input.
 
 **Why it happens.** The throttle (`src/http/authThrottle.ts`) is in memory. After repeated wrong passwords for an email, that email backs off; a burst from one network can also fill the per-IP or shared bucket (`DASHBOARD_TRUST_XFF` unset = one shared bucket for everyone). Someone else typing wrong passwords for the founder's email can therefore lock the founder out for a while.
 
+**The profile password check shares that budget (accepted trade-off, ADR-0011 PR 5).** Wrong-password guessing through `/login` and the "current password" check on the Profile page use the same per-email backoff. An attacker who holds the basic-auth credential can therefore keep the owner from changing their password for as long as the attack lasts. The unlock is the same restart as below; signing out of every device and the reset email are unaffected.
+
 **Two separate keyspaces (PR 4b-ii, N1/N2).**
 - **Sign-in** (`/login`): per-email backoff plus the per-IP / shared bucket. Counts failed sign-ins.
 - **Email links** (`POST /auth/confirm`, the "Continue" button): its own `link|<ip>` / `link|shared` bucket. It counts **every** attempt (each one calls Supabase), so it caps how often we call `verifyOtp`. With `DASHBOARD_TRUST_XFF` unset that is 50 link confirmations per 15 minutes for everyone together.

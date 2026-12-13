@@ -46,7 +46,7 @@ const MODES = {
       "/forgot-password": [404],
       "/profile": [200],
       "POST /api/settings/sla": [400],
-      "POST /api/profile/display-name": [400],
+      "POST /api/profile/display-name": [403],
     },
   },
   "off + staging-like config": {
@@ -67,7 +67,7 @@ const MODES = {
       "/forgot-password": [200, undefined, "same-origin"],
       "/profile": [200],
       "POST /api/settings/sla": [400],
-      "POST /api/profile/display-name": [400],
+      "POST /api/profile/display-name": [403],
     },
   },
   "unset flag (= enforce), no config": {
@@ -177,7 +177,18 @@ for (const [label, mode] of Object.entries(MODES)) {
     }
     for (const [req, [wantStatus, wantLoc, wantReferrer]] of Object.entries(mode.expect)) {
       const [method, path] = req.startsWith("POST ") ? ["POST", req.slice(5)] : ["GET", req];
-      const res = await fetch(`${BASE}${path}`, { method, redirect: "manual" });
+      // The profile write gets valid JSON and a same-host Origin, so under `off`
+      // it reaches its own "needs a signed-in member" 403 (not a 400 on an empty body).
+      const init =
+        path === "/api/profile/display-name"
+          ? {
+              method,
+              redirect: "manual",
+              headers: { "content-type": "application/json", origin: BASE },
+              body: JSON.stringify({ display_name: "Smoke" }),
+            }
+          : { method, redirect: "manual" };
+      const res = await fetch(`${BASE}${path}`, init);
       const loc = res.headers.get("location");
       const locPath = loc ? new URL(loc, BASE).pathname + new URL(loc, BASE).search : null;
       const cookies = res.headers.getSetCookie?.() ?? [];
