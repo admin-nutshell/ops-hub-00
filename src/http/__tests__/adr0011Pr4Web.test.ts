@@ -154,7 +154,34 @@ describe("route coverage: gated or explicitly public", () => {
     const src = read(join(WEB, "lib", "writeQueries.ts"));
     const fns = [...src.matchAll(/export async function (\w+)\([^)]*\) \{\n {2}(.*)\n/g)];
     expect(fns.length).toBeGreaterThanOrEqual(6);
-    for (const m of fns) expect([m[1], m[2]]).toEqual([m[1], "await assertMember();"]);
+    // PR 6: the three audited writes take the audit actor from the gate's return value.
+    const gated = (line: string) =>
+      line === "await assertMember();" || line === "const actor = await assertMember();"
+        ? "await assertMember();"
+        : line;
+    for (const m of fns) expect([m[1], gated(m[2])]).toEqual([m[1], "await assertMember();"]);
+  });
+
+  it("PR 6: audited writes pass the gate-derived actor, never request input", () => {
+    const src = read(join(WEB, "lib", "writeQueries.ts"));
+    for (const [fn, call] of [
+      ["writeSlaConfig", "updateSlaConfig(pool(), scope, patch, actor)"],
+      [
+        "writeModelRouting",
+        "upsertModelRouting(pool(), { projectId: scope.projectId }, input, actor)",
+      ],
+      [
+        "writeFeatureFlagToggle",
+        "toggleFeatureFlag(pool(), { projectId: scope.projectId }, input, actor)",
+      ],
+    ] as const) {
+      const start = src.indexOf(`export async function ${fn}(`);
+      const body = src.slice(start, src.indexOf("\n}\n", start));
+      expect(body).toContain("const actor = await assertMember();");
+      expect(body).toContain(call);
+      expect(body.match(/\bactor\s*=/g)).toHaveLength(1);
+      expect(body).not.toMatch(/(rawPayload|origin)[^;\n]*actor/i);
+    }
   });
 
   it("writeQueries' origin check uses the enforce-aware allowlist rule", () => {
@@ -266,7 +293,7 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
   it("TopBar renders today's exact markup unless a member is signed in", () => {
     const src = read(join(WEB, "components", "TopBar.tsx"));
     expect(src).toContain(
-      `) : (\n        <div className="text-right font-mono text-[11px] text-text-faint">\n          Read-only console · Sprint 6 (T-59)\n        </div>\n      )}`
+      `) : (\n        <div className="text-right font-mono text-[11px] text-text-faint">\n          Operations console\n        </div>\n      )}`
     );
     expect(src).toMatch(/gate\.kind === "member" \?/);
   });
@@ -311,6 +338,23 @@ describe("PR 4b: email links and set-password (N9)", () => {
     expect(body.indexOf("await setPasswordGate()")).toBeGreaterThan(0);
     expect(body.indexOf("await setPasswordGate()")).toBeLessThan(body.indexOf("updateUser("));
     expect(body.indexOf("await originOk()")).toBeLessThan(body.indexOf("updateUser("));
+  });
+
+  it("the set-password page always mounts the form so the action's answer is never discarded", () => {
+    const page = setPwPage();
+    // No server-side swap of the form for a bare message.
+    expect(page).toContain("<SetPasswordForm gateOk={gate.ok} />");
+    expect(page).not.toMatch(/gate\.ok \?/);
+    const form = read(join(APP, "(auth)", "auth", "set-password", "SetPasswordForm.tsx"));
+    expect(form).toContain("gateOk: boolean");
+    // The form is only usable when the gate passed and the action did not refuse.
+    expect(form).toContain('if (state.done === "no_access" || !gateOk) {');
+    expect(form.indexOf("!gateOk")).toBeLessThan(form.indexOf("<form action={action}"));
+    // The no-access message is a fixed string that says what happened in plain words.
+    const msg = actions().match(/const SETPW_NO_ACCESS =\s*"([^"]+)"/)?.[1] ?? "";
+    expect(msg).toMatch(/password is set/);
+    expect(msg).toMatch(/does not have access/);
+    expect(msg).toMatch(/Ask the owner/);
   });
 
   it("after the password is set, membership is checked and the profile ensured", () => {

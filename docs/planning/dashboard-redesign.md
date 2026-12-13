@@ -24,7 +24,7 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 | Screen | What it shows | Notes |
 |---|---|---|
 | **Products** (home) | One card per connected product: repo, autonomy level, open findings, open draft PRs, last scan, cost this month | Product switcher in the top bar |
-| **Connect a repo** | Lists repos the GitHub App can already access; pick one; creates the product with autonomy = off | Own-account repos only, read-only start (founder decision 2026-12-06). Needs sign-in first. |
+| **Connect a repo** | Lists repos the GitHub App can already access; pick one; creates the product at autonomy = detect (watch only; "paused"/off is the only alternative) | Own-account repos only, read-only start (founder decision 2026-12-06). Needs sign-in first. Design: ADR-0013. |
 | **Findings** | Findings list with severity/state; finding detail with the raw alert, attempts, and links | Extends today's findings panel |
 | **Fix review** | For one attempt: the proposed diff, the sandbox result (build/lint/test), the draft PR link, a "close / retry" action | The step missing from the first live run: the first proposed fix was wrong and only a human noticed |
 | **Autonomy & kill switch** | Per product and change type: detect / propose / gated / full auto; one global kill switch | The core control of the platform (plan file). Highest-risk screen: needs its own security review |
@@ -56,8 +56,12 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 2. **New visual style: yes.** Direction still to be chosen (see section 7).
 3. **Users: only the founder for now.** Role-based access is not needed yet; keep per-person sign-in (single user) and design roles later.
 
+**Decided 2026-12-13 (ADR-0013 §6):**
+4. **Connect a repo requires personal sign-in.** Yes, as recommended. The screen refuses to run without a signed-in user.
+5. **Split the GitHub App into a reader and a writer.** Yes. Done as its own PR (ADR-0013 PR 1b). It is mandatory before any repo other than TTS is connected at all, even as "watch only" (founder decision 2026-12-13). This includes the throwaway test repo for the staging test.
+
 **Still open (recommendations stand until the founder says otherwise):**
-- Sign-in goes live before any new write screen (repo connect, autonomy dial).
+- Sign-in goes live before the other new write screens (autonomy dial). Settled for repo connect on 2026-12-13 (decision 4 above).
 - No provider API-key entry in the dashboard (link to LiteLLM instead).
 
 ## 7. Visual direction (to decide next)

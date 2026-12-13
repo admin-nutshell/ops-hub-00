@@ -13,8 +13,8 @@ export async function FeatureFlagsSection() {
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-card">
       <div className="border-b border-border-soft px-[22px] py-[17px]">
-        <h2 className="text-[13px] font-[650]">Feature flags</h2>
-        <p className="mt-1 text-xs text-text-muted">
+        <h2 className="text-heading font-[650]">Feature flags</h2>
+        <p className="mt-1 text-meta text-text-muted">
           Toggle existing flags for this project. Flag creation/deletion is not available here.
         </p>
       </div>

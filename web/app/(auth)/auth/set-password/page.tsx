@@ -15,16 +15,20 @@ export default async function SetPasswordPage() {
   return (
     <main className="mx-auto flex max-w-[380px] flex-col gap-5 px-8 pt-24">
       <div>
-        <h1 className="text-[17px] font-[650]">Ops Hub</h1>
-        <p className="text-[13px] text-text-faint">Choose a password (at least 14 characters).</p>
+        <h1 className="text-page font-[650]">Ops Hub</h1>
+        <p className="text-meta text-text-faint">Choose a password (at least 14 characters).</p>
       </div>
-      {gate.ok ? (
-        <SetPasswordForm />
-      ) : (
-        <p className="text-[14px] text-text-faint">
-          This page needs a fresh link from your email. Open the newest link and try again.
-        </p>
-      )}
+      {/*
+        Always the same component, never a server-side swap with a bare <p>.
+        A setPassword action that revokes the session (password set, but not a
+        member; or the membership check failed) clears the cookies, so Next
+        re-renders this page inside the action's own response and the gate then
+        fails. Swapping the form out here unmounted it and threw away the
+        action's own answer, so the user saw "needs a fresh link" for a
+        password that HAD been set. The form is still rendered only when the
+        gate passes; the action re-checks N9 itself.
+      */}
+      <SetPasswordForm gateOk={gate.ok} />
     </main>
   );
 }

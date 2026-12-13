@@ -8,10 +8,10 @@ export function ErrorNote({ label, error }: { label: string; error: unknown }) {
   return (
     <div
       role="alert"
-      className="flex flex-col gap-[5px] rounded-xl border border-critical/30 bg-critical/[0.12] p-5 text-sm shadow-card"
+      className="flex flex-col gap-[5px] rounded-xl border border-critical/30 bg-critical/[0.12] p-5 text-body shadow-card"
     >
       <span className="font-[650] text-critical">{label} failed to load</span>
-      <span className="font-mono text-[11.5px] text-text-muted">{message.slice(0, 200)}</span>
+      <span className="font-mono text-meta text-text-muted">{message.slice(0, 200)}</span>
     </div>
   );
 }
@@ -22,8 +22,8 @@ export function ErrorNote({ label, error }: { label: string; error: unknown }) {
 // anywhere else a widget has no number to show yet.
 export function PendingNote({ title, message }: { title: string; message: string }) {
   return (
-    <div className="flex flex-col gap-[5px] rounded-xl border border-warn/30 bg-warn/[0.12] p-5 text-sm shadow-card">
-      <span className="text-sm font-[650] text-warn">{title}</span>
+    <div className="flex flex-col gap-[5px] rounded-xl border border-warn/30 bg-warn/[0.12] p-5 text-body shadow-card">
+      <span className="text-body font-[650] text-warn">{title}</span>
       <span className="text-text-muted">{message}</span>
     </div>
   );

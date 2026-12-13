@@ -16,7 +16,7 @@ export function ProductSwitcher({
   selected: string;
 }) {
   const itemClass = (active: boolean) =>
-    `inline-flex min-h-[36px] items-center rounded-lg border px-3 text-[12.5px] font-[600] ${
+    `inline-flex min-h-[36px] items-center rounded-lg border px-3 text-meta font-[600] ${
       active
         ? "border-text bg-surface-raised text-text"
         : "border-border bg-surface text-text-muted hover:text-text"
@@ -24,7 +24,7 @@ export function ProductSwitcher({
 
   return (
     <nav aria-label="Product" className="flex flex-wrap items-center gap-2">
-      <span className="text-[12.5px] font-[600] text-text-muted">Product:</span>
+      <span className="text-meta font-[600] text-text-muted">Product:</span>
       <Link
         href="/"
         className={itemClass(selected === "all")}

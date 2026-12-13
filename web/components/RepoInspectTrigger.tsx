@@ -112,12 +112,12 @@ export function RepoInspectTrigger({ view }: { view: RepoSnapshotView }) {
         type="button"
         onClick={handleTrigger}
         disabled={busy}
-        className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+        className="rounded-lg bg-accent px-3 py-1.5 text-meta font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {polling ? "Inspecting…" : view.status === "ready" ? "Re-inspect repo" : "Inspect repo"}
       </button>
       {polling ? (
-        <div role="status" aria-live="polite" className="max-w-[260px] text-right text-[11px] text-text-faint">
+        <div role="status" aria-live="polite" className="max-w-[260px] text-right text-meta text-text-faint">
           Waiting for a fresh snapshot — polling every few seconds…
         </div>
       ) : (

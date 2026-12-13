@@ -56,7 +56,7 @@ export function DisplayNameForm({ initialName }: { initialName: string }) {
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-3 px-[22px] py-[17px]">
       <div className="flex flex-wrap items-end gap-3">
-        <label className="flex flex-col gap-1 text-xs text-text-muted" htmlFor="profile-display-name">
+        <label className="flex flex-col gap-1 text-meta text-text-muted" htmlFor="profile-display-name">
           Display name
           <input
             id="profile-display-name"
@@ -67,18 +67,18 @@ export function DisplayNameForm({ initialName }: { initialName: string }) {
             value={name}
             onChange={(e) => setName(e.target.value)}
             aria-describedby="profile-display-name-help"
-            className="w-72 rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-[13px] text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            className="w-72 rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-body text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           />
         </label>
         <button
           type="submit"
           disabled={status.kind === "saving"}
-          className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+          className="rounded-lg bg-accent px-3 py-1.5 text-meta font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
         >
           Save
         </button>
       </div>
-      <p id="profile-display-name-help" className="text-[11.5px] text-text-faint">
+      <p id="profile-display-name-help" className="text-meta text-text-faint">
         Letters, numbers, punctuation and single spaces. Leave it empty to clear it.
       </p>
       <WriteStatus state={status} />

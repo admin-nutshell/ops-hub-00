@@ -12,7 +12,7 @@ export function ForgotPasswordForm() {
   const [state, action, pending] = useActionState(requestPasswordReset, initial);
   if (state.done === "sent") {
     return (
-      <p role="status" className="text-[14px] text-text-faint">
+      <p role="status" className="text-body text-text-faint">
         If an account exists for that address, a reset link is on its way. It can take a few
         minutes. Open the newest link; each link works once. If nothing arrives, check your spam
         folder, wait a few minutes and try again.
@@ -21,7 +21,7 @@ export function ForgotPasswordForm() {
   }
   return (
     <form action={action} className="flex flex-col gap-3" autoComplete="on">
-      <label className="flex flex-col gap-1 text-[13px]">
+      <label className="flex flex-col gap-1 text-meta">
         Email
         <input
           name="email"
@@ -33,14 +33,14 @@ export function ForgotPasswordForm() {
         />
       </label>
       {state.error ? (
-        <p role="alert" className="text-[13px] text-red-400">
+        <p role="alert" className="text-meta text-red-400">
           {state.error}
         </p>
       ) : null}
       <button
         type="submit"
         disabled={pending}
-        className="mt-1 rounded-md bg-accent px-3 py-2 text-[14px] font-[600] text-[#0a0d1a] disabled:opacity-60"
+        className="mt-1 rounded-md bg-accent px-3 py-2 text-meta font-[600] text-[#0a0d1a] disabled:opacity-60"
       >
         {pending ? "Sending…" : "Send reset link"}
       </button>

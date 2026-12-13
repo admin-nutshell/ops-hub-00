@@ -142,7 +142,7 @@ export function FixAuthorTrigger({ findingId, state }: { findingId: string; stat
         type="button"
         onClick={handleTrigger}
         disabled={busy}
-        className="rounded-md bg-surface-raised px-2.5 py-1 text-[11px] font-[600] text-text hover:bg-border-soft disabled:cursor-not-allowed disabled:opacity-50"
+        className="rounded-md bg-surface-raised px-2.5 py-1 text-meta font-[600] text-text hover:bg-border-soft disabled:cursor-not-allowed disabled:opacity-50"
       >
         {polling ? "Proposing…" : "Propose a fix"}
       </button>
@@ -150,7 +150,7 @@ export function FixAuthorTrigger({ findingId, state }: { findingId: string; stat
         <div
           role="status"
           aria-live="polite"
-          className="max-w-[220px] text-[10.5px] text-text-faint"
+          className="max-w-[220px] text-meta text-text-faint"
         >
           Waiting for state change — polling every few seconds…
         </div>

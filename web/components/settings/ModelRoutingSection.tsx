@@ -21,8 +21,8 @@ export async function ModelRoutingSection() {
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-card">
       <div className="border-b border-border-soft px-[22px] py-[17px]">
-        <h2 className="text-[13px] font-[650]">Model routing</h2>
-        <p className="mt-1 text-xs text-text-muted">
+        <h2 className="text-heading font-[650]">Model routing</h2>
+        <p className="mt-1 text-meta text-text-muted">
           Which LiteLLM alias each agent function calls. Choices are limited to a curated,
           production-vetted allowlist (T-79) — a model can&apos;t be introduced here, only selected
           among ones already running in production.

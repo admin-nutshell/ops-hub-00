@@ -15,7 +15,7 @@ const TABS: { id: NavTab; href: string; label: string }[] = [
 
 export function NavTabs({ active }: { active: NavTab }) {
   const tabClass = (tab: NavTab) =>
-    `rounded-lg px-3 py-1.5 text-[12.5px] font-[600] transition-colors ${
+    `rounded-lg px-3 py-1.5 text-meta font-[600] transition-colors ${
       active === tab
         ? "bg-surface-raised text-text underline decoration-2 underline-offset-[6px]"
         : "text-text-muted hover:text-text"

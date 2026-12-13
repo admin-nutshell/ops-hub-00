@@ -27,7 +27,7 @@ export default async function ProductsHomePage({
   const { product } = await searchParams;
 
   return (
-    <main className="mx-auto flex max-w-[1320px] flex-col gap-[26px] px-8 pt-8 pb-[72px]">
+    <main className="mx-auto flex max-w-[1320px] flex-col gap-[26px] px-4 pt-6 sm:px-8 sm:pt-8 pb-[72px]">
       <Suspense fallback={<div className="h-14 animate-pulse rounded-xl bg-surface" />}>
         <TopBar />
       </Suspense>
@@ -35,8 +35,8 @@ export default async function ProductsHomePage({
       <NavTabs active="products" />
 
       <div>
-        <h1 className="text-[28px] font-[700] tracking-[-0.01em]">Products</h1>
-        <p className="mt-1.5 text-[14.5px] text-text-muted">
+        <h1 className="text-page font-[700] tracking-[-0.01em]">Products</h1>
+        <p className="mt-1.5 text-meta text-text-muted">
           Every connected repo, what the agents found, and what is waiting for you.
         </p>
       </div>

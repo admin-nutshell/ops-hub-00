@@ -15,14 +15,14 @@ export function ConfirmForm({ tokenHash, type }: { tokenHash: string; type: stri
       <input type="hidden" name="token_hash" value={tokenHash} />
       <input type="hidden" name="type" value={type} />
       {state.error ? (
-        <p role="alert" className="text-[13px] text-red-400">
+        <p role="alert" className="text-meta text-red-400">
           {state.error}
         </p>
       ) : null}
       <button
         type="submit"
         disabled={pending}
-        className="mt-1 rounded-md bg-accent px-3 py-2 text-[14px] font-[600] text-[#0a0d1a] disabled:opacity-60"
+        className="mt-1 rounded-md bg-accent px-3 py-2 text-meta font-[600] text-[#0a0d1a] disabled:opacity-60"
       >
         {pending ? "Checking…" : "Continue"}
       </button>

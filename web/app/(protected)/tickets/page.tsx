@@ -33,7 +33,7 @@ export default async function DashboardPage() {
   if (blocked) return blocked;
 
   return (
-    <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-8 pt-8 pb-[72px]">
+    <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-4 pt-6 sm:px-8 sm:pt-8 pb-[72px]">
       <Suspense fallback={<div className="h-14 animate-pulse rounded-xl bg-surface" />}>
         <TopBar />
       </Suspense>
@@ -76,7 +76,7 @@ export default async function DashboardPage() {
         </div>
       </section>
 
-      <p className="text-xs text-text-muted">
+      <p className="text-meta text-text-muted">
         The repository and vulnerability-findings panels moved to the{" "}
         <Link href="/findings" className="underline">
           Findings

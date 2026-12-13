@@ -38,7 +38,7 @@ export function ThemeToggle() {
       <button
         type="button"
         disabled
-        className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-border bg-surface px-3 text-[12.5px] font-[600] text-text hover:bg-surface-raised"
+        className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-border bg-surface px-3 text-meta font-[600] text-text hover:bg-surface-raised"
       >
         Dark mode
       </button>
@@ -51,7 +51,7 @@ export function ThemeToggle() {
       role="switch"
       aria-checked={dark}
       onClick={toggle}
-      className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-border bg-surface px-3 text-[12.5px] font-[600] text-text hover:bg-surface-raised"
+      className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-border bg-surface px-3 text-meta font-[600] text-text hover:bg-surface-raised"
     >
       <span aria-hidden="true">{dark ? "☾" : "☀"}</span>
       Dark mode: {dark ? "on" : "off"}

@@ -24,16 +24,16 @@ export default async function LoginPage({
   return (
     <main className="mx-auto flex max-w-[380px] flex-col gap-5 px-8 pt-24">
       <div>
-        <h1 className="text-[17px] font-[650]">Ops Hub</h1>
-        <p className="text-[13px] text-text-faint">Sign in to continue.</p>
+        <h1 className="text-page font-[650]">Ops Hub</h1>
+        <p className="text-meta text-text-faint">Sign in to continue.</p>
       </div>
       {available ? (
         <LoginForm next={next} />
       ) : (
-        <p className="text-[14px] text-text-faint">Sign-in is not available right now.</p>
+        <p className="text-body text-text-faint">Sign-in is not available right now.</p>
       )}
       {available ? (
-        <Link href="/forgot-password" className="text-[13px] text-text-faint underline">
+        <Link href="/forgot-password" className="text-meta text-text-faint underline">
           Forgot your password?
         </Link>
       ) : null}
