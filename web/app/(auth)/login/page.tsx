@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { authPagesAvailable, safeNextPath } from "../../../../src/http/dashboardAuth";
 import { getAuthConfig } from "@/lib/auth";
 import { LoginForm } from "./LoginForm";
@@ -31,6 +32,11 @@ export default async function LoginPage({
       ) : (
         <p className="text-[14px] text-text-faint">Sign-in is not available right now.</p>
       )}
+      {available ? (
+        <Link href="/forgot-password" className="text-[13px] text-text-faint underline">
+          Forgot your password?
+        </Link>
+      ) : null}
     </main>
   );
 }

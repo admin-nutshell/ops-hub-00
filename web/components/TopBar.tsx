@@ -1,5 +1,6 @@
 import { loadScopeLabel } from "../lib/queries";
 import { requireMember } from "../lib/auth";
+import Link from "next/link";
 import { signOut } from "../lib/authActions";
 
 // Theme v2 note: the approved mockup (docs/design/ops-dashboard-mockup-v2-dark.html)
@@ -48,6 +49,9 @@ export async function TopBar() {
       {gate.kind === "member" ? (
         <div className="flex items-center gap-4 text-right font-mono text-[11px] text-text-faint">
           <span>Read-only console · Sprint 6 (T-59)</span>
+          <Link href="/profile" className="underline hover:text-text">
+            Profile
+          </Link>
           <form action={signOut}>
             <button type="submit" className="underline hover:text-text">
               Sign out

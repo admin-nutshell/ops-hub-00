@@ -27,6 +27,12 @@ import { triggerRepoInspect } from "../../src/metrics/repoInspect";
 import { triggerVulnDetect } from "../../src/metrics/vulnDetect";
 import { triggerFixAuthor, validateFixAuthorTriggerInput } from "../../src/metrics/fixAuthor";
 import { isTrustedAuthOrigin, parseAuthMode } from "../../src/http/dashboardAuth";
+import {
+  DISPLAY_NAME_MESSAGES,
+  ProfileNotMemberError,
+  updateDisplayName,
+  validateDisplayName,
+} from "../../src/http/dashboardProfile";
 import { requireMember } from "./auth";
 
 export { SettingsWriteError, ValidationError };
@@ -178,4 +184,41 @@ export async function triggerFixAuthorRequest(rawPayload: unknown, origin: Reque
   const scope = requireProductScope();
   const input = validateFixAuthorTriggerInput(rawPayload);
   return triggerFixAuthor(scope.productId, input.findingId);
+}
+
+// ADR-0011 PR 5 — the Profile page's display-name write. The user id comes
+// ONLY from the validated session (requireMember), never from the body; the
+// project is the server-pinned one. Under DASHBOARD_AUTH=off there is no
+// user, so the write is refused (stricter than a no-op). The body must be
+// exactly { "display_name": string }.
+export async function writeDisplayName(rawPayload: unknown, origin: RequestOriginInfo) {
+  await assertMember();
+  assertTrustedOrigin(origin);
+  const scope = requireScope();
+  const gate = await requireMember();
+  if (gate.kind !== "member") {
+    throw new SettingsWriteError("the profile needs a signed-in member", 403);
+  }
+  if (
+    typeof rawPayload !== "object" ||
+    rawPayload === null ||
+    Array.isArray(rawPayload) ||
+    Object.keys(rawPayload).length !== 1 ||
+    !("display_name" in rawPayload)
+  ) {
+    throw new ValidationError('body must be exactly { "display_name": string }');
+  }
+  const name = validateDisplayName((rawPayload as { display_name: unknown }).display_name);
+  if (!name.ok) throw new ValidationError(DISPLAY_NAME_MESSAGES[name.reason]);
+  try {
+    const r = await updateDisplayName(
+      pool(),
+      { projectId: scope.projectId, userId: gate.userId },
+      name.value
+    );
+    return { changed: r.changed, display_name: r.after };
+  } catch (err) {
+    if (err instanceof ProfileNotMemberError) throw new SettingsWriteError("forbidden", 403);
+    throw err;
+  }
 }

@@ -4,6 +4,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import {
   authPagesAvailable,
+  buildRedirectTo,
   classifySignInError,
   isTrustedAuthOrigin,
   safeNextPath,
@@ -16,6 +17,13 @@ import { SET_PASSWORD_WINDOW_SECONDS, parseEmailLinkInput } from "../../src/http
 import { runConfirmEmailLink, runSetPassword } from "../../src/http/dashboardEmailLinkFlow";
 import { clientIpKey, emailKey, parseTrustXff } from "../../src/http/authThrottle";
 import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembership";
+import { parseResetEmail } from "../../src/http/dashboardProfile";
+import {
+  FORGOT_MIN_DURATION_MS,
+  runChangePassword,
+  runForgotPassword,
+  runSignOutEverywhere,
+} from "../../src/http/dashboardProfileFlow";
 import {
   auditAuth,
   authPool,
@@ -26,10 +34,14 @@ import {
   getAuthConfig,
   markerCookieName,
   requestCookieJar,
+  requireMember,
+  revokeAllSessions,
   revokeOtherSessions,
   revokeSession,
+  sendRecoveryEmail,
   setPasswordGate,
   validateSession,
+  verifyCurrentPassword,
   type CookieAdapter,
 } from "./auth";
 import type { AttemptOutcome } from "../../src/http/authThrottle";
@@ -383,4 +395,173 @@ export async function setPassword(
     default:
       return { error: SETPW_REFUSED };
   }
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0011 PR 5 — Profile page (change password, sign out everywhere) and
+// /forgot-password. The display name is written through the API route and the
+// writeQueries binding (web/app/api/profile/display-name), not here.
+// Every action: origin check first, identity from the validated session only
+// (never from the form), fixed messages, nothing echoed.
+// ---------------------------------------------------------------------------
+
+export type ChangePasswordState = {
+  error: string | null;
+  done?: "changed" | "changed_others_unconfirmed";
+};
+export type SignOutEverywhereState = { error: string | null };
+export type ForgotPasswordState = { error: string | null; done?: "sent" };
+
+const PROFILE_UNAVAILABLE = "This is not available right now. Try again in a few minutes.";
+const SESSION_ENDED = "Your session has ended. Sign in again.";
+const PW_SAME = "Choose a password that is different from the current one.";
+const PW_CURRENT_WRONG = "The current password is incorrect.";
+const PW_REAUTH =
+  "For security, sign out, sign in again, then change your password straight away.";
+const PW_REFUSED = "The password could not be changed. Sign out, sign in again and try once more.";
+const PW_UNAVAILABLE = "The password could not be changed right now. Try again in a few minutes.";
+const SIGNOUT_ALL_FAILED =
+  "We could not confirm that every session was ended. You are still signed in here. Try again.";
+
+/** The signed-in member behind a profile action, or the message to show instead. */
+async function profileMember(): Promise<
+  { ok: true; userId: string; email: string | null } | { ok: false; error: string }
+> {
+  const gate = await requireMember();
+  if (gate.kind === "member") return { ok: true, userId: gate.userId, email: gate.email };
+  if (gate.kind === "unauthenticated") return { ok: false, error: SESSION_ENDED };
+  return { ok: false, error: PROFILE_UNAVAILABLE };
+}
+
+export async function changePassword(
+  _prev: ChangePasswordState,
+  form: FormData
+): Promise<ChangePasswordState> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg) || !cfg.projectId) return { error: PROFILE_UNAVAILABLE };
+  if (!(await originOk())) return { error: PROFILE_UNAVAILABLE };
+  const me = await profileMember();
+  if (!me.ok) return { error: me.error };
+  // The re-check needs the account's own address (from getUser(), never the form).
+  const email = me.email;
+  if (!email) return { error: PROFILE_UNAVAILABLE };
+
+  let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
+  try {
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
+  } catch {
+    return { error: PROFILE_UNAVAILABLE };
+  }
+  const h = await headers();
+  const ipKey = clientIpKey(h.get("x-forwarded-for"), parseTrustXff(process.env.DASHBOARD_TRUST_XFF));
+
+  const result = await runChangePassword(
+    {
+      verifyCurrent: (password) => verifyCurrentPassword(cfg, email, password),
+      updatePassword: (password) => supabase.auth.updateUser({ password }),
+      revokeOtherSessions: () => revokeOtherSessions(supabase),
+      audit: (action, userId, detail) => auditAuth(cfg, action, userId, detail),
+      throttle: authThrottle(),
+      log: (line) => console.error(line),
+    },
+    {
+      userId: me.userId,
+      email,
+      current: form.get("current_password"),
+      next: form.get("password"),
+      confirm: form.get("confirm"),
+      ipKey,
+    }
+  );
+  if (result.kind === "ok") {
+    return { error: null, done: result.othersRevoked ? "changed" : "changed_others_unconfirmed" };
+  }
+  switch (result.error) {
+    case "too_short":
+      return { error: SETPW_TOO_SHORT };
+    case "too_long":
+      return { error: SETPW_TOO_LONG };
+    case "mismatch":
+      return { error: SETPW_MISMATCH };
+    case "same":
+      return { error: PW_SAME };
+    case "current_incorrect":
+      return { error: PW_CURRENT_WRONG };
+    case "throttled":
+      return { error: THROTTLED };
+    case "rejected":
+      return { error: SETPW_REJECTED };
+    case "reauth_needed":
+      return { error: PW_REAUTH };
+    case "refused":
+      return { error: PW_REFUSED };
+    default:
+      return { error: PW_UNAVAILABLE };
+  }
+}
+
+/**
+ * "Sign out everywhere" (scope global). Cookies are cleared only after the
+ * server confirmed the revoke; otherwise the failure is shown and the member
+ * stays signed in to retry. A plain "Sign out" is the existing signOut action.
+ */
+export async function signOutEverywhere(): Promise<SignOutEverywhereState> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg) || !(await originOk())) return { error: PROFILE_UNAVAILABLE };
+  const me = await profileMember();
+  if (!me.ok) return { error: me.error };
+
+  let supabase: ReturnType<typeof createAuthClient>;
+  let jar: CookieAdapter;
+  try {
+    jar = await requestCookieJar();
+    supabase = createAuthClient(cfg, jar);
+  } catch {
+    return { error: PROFILE_UNAVAILABLE };
+  }
+  const result = await runSignOutEverywhere(
+    {
+      revokeAll: () => revokeAllSessions(supabase),
+      clearCookies: () => clearAuthCookies(cfg, jar),
+      audit: (action, userId, detail) => auditAuth(cfg, action, userId, detail),
+    },
+    { userId: me.userId }
+  );
+  if (result.kind === "signed_out") redirect("/login");
+  return { error: SIGNOUT_ALL_FAILED };
+}
+
+/**
+ * /forgot-password. The answer is the same for a known address, an unknown
+ * one, a malformed one and any Supabase result; only the caller's own request
+ * volume can change it (throttled). Every answer takes at least
+ * FORGOT_MIN_DURATION_MS. redirectTo comes only from DASHBOARD_PUBLIC_URL (C4).
+ */
+export async function requestPasswordReset(
+  _prev: ForgotPasswordState,
+  form: FormData
+): Promise<ForgotPasswordState> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg) || !cfg.publicUrl) return { error: PROFILE_UNAVAILABLE };
+  if (!(await originOk())) return { error: PROFILE_UNAVAILABLE };
+  const redirectTo = buildRedirectTo(cfg.publicUrl, "/auth/confirm");
+  const h = await headers();
+  const ipKey = clientIpKey(h.get("x-forwarded-for"), parseTrustXff(process.env.DASHBOARD_TRUST_XFF));
+
+  const result = await runForgotPassword(
+    {
+      sendReset: (email) => sendRecoveryEmail(cfg, email, redirectTo),
+      audit: (action, userId, detail) => auditAuth(cfg, action, userId, detail),
+      throttle: authThrottle(),
+      log: (line) => console.error(line),
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      minDurationMs: FORGOT_MIN_DURATION_MS,
+    },
+    { email: parseResetEmail(form.get("email")), ipKey }
+  );
+  if (result.kind === "throttled") return { error: THROTTLED };
+  return { error: null, done: "sent" };
 }

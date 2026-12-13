@@ -26,7 +26,7 @@ A flood in one keyspace cannot lock out the other: a burst of fake "Continue" cl
 If it happens again soon, someone is guessing: leave the lockout in place, check the `auth.sign_in_failed` / `auth.sign_in_throttled` rows in `audit_log`, and post to `FOUNDER_QUEUE.md`.
 
 **Other ways in while locked out** (no restart needed):
-- The password-reset email (once PR 5 ships `/forgot-password`) is a separate path with its own throttle bucket.
+- The password-reset email (`/forgot-password`, ADR-0011 PR 5) is a separate path with its own throttle keyspaces (`reset|<ip>` and a per-address `rst:` key), so a sign-in lockout does not block it and a reset flood does not lock sign-in. A restart clears them too. The page always answers the same way, so it cannot tell you whether an address has an account: check Supabase → Authentication → Users instead.
 - `DASHBOARD_AUTH=off` through the PR 3 provisioning workflow is the full rollback (Traefik basic auth still protects the dashboard). Never delete the `DASHBOARD_AUTH` row: unset means `enforce`.
 
 **Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2); the proof is run and recorded before the first invite, §6 step 5), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network; each client then also gets its own link bucket. Until then the per-email cap and the link bucket stay global on purpose.

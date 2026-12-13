@@ -43,7 +43,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [200],
       "/auth/confirm?token_hash=x": [404],
       "/auth/set-password": [404],
+      "/forgot-password": [404],
+      "/profile": [200],
       "POST /api/settings/sla": [400],
+      "POST /api/profile/display-name": [400],
     },
   },
   "off + staging-like config": {
@@ -61,7 +64,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [303, "/login", "no-referrer"],
       "/auth/confirm?token_hash=x": [200, undefined, "strict-origin"],
       "/auth/set-password": [200, undefined, "same-origin"],
+      "/forgot-password": [200, undefined, "same-origin"],
+      "/profile": [200],
       "POST /api/settings/sla": [400],
+      "POST /api/profile/display-name": [400],
     },
   },
   "unset flag (= enforce), no config": {
@@ -73,7 +79,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [503],
       "/auth/confirm?token_hash=x": [503],
       "/auth/set-password": [503],
+      "/forgot-password": [503],
+      "/profile": [503],
       "POST /api/settings/sla": [503],
+      "POST /api/profile/display-name": [503],
     },
   },
   "enforce, full config": {
@@ -99,7 +108,12 @@ const MODES = {
         [200, undefined, "strict-origin"],
       // No session, no marker: the N9 gate refuses, the page still renders.
       "/auth/set-password": [200, undefined, "same-origin"],
+      // PR 5: the request page is public (and reveals nothing); the profile
+      // and its write route are behind the session check.
+      "/forgot-password": [200, undefined, "same-origin"],
+      "/profile": [303, "/login?next=%2Fprofile", "no-referrer"],
       "POST /api/settings/sla": [401],
+      "POST /api/profile/display-name": [401],
     },
   },
 };
