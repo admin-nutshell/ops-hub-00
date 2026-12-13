@@ -92,6 +92,54 @@ export type SetPasswordGate =
       reason: "no_session" | "no_marker" | "marker_mismatch" | "not_otp" | "stale" | "consumed";
     };
 
+/** Fixed stage words for the N9 refusal log line (where the claims read stopped). */
+export const N9_LOG_STAGES = [
+  "ok",
+  "no_stored_session",
+  "user_check_refused",
+  "claims_unreadable",
+  "thrown",
+] as const;
+// "unavailable" is returned before the read, never logged, so it is not listed.
+const N9_LOG_REASONS = [
+  "no_session",
+  "no_marker",
+  "marker_mismatch",
+  "not_otp",
+  "stale",
+  "consumed",
+] as const;
+
+/**
+ * The one fixed-shape log line for an N9 refusal at page load. Every field is
+ * re-validated here against a fixed word list or a strict shape, so even a
+ * caller bug cannot put free text, a token, a cookie value, an email or a
+ * user id into the log. Anything off-list renders as `other` / `-`.
+ */
+export function formatN9RefusalLine(input: {
+  reason: string;
+  stage: string;
+  status: string;
+  code: string;
+  sessionParts: number;
+  markerPresent: boolean;
+}): string {
+  const word = (v: string, list: readonly string[]) => (list.includes(v) ? v : "other");
+  const status = /^[0-9]{1,3}$/.test(input.status) ? input.status : "-";
+  const code = /^[a-z0-9_]{1,64}$/.test(input.code) ? input.code : "-";
+  const parts =
+    Number.isInteger(input.sessionParts) && input.sessionParts >= 0 && input.sessionParts < 100
+      ? String(input.sessionParts)
+      : "-";
+  return (
+    "[dashboard-auth] N9 gate refused: " +
+    `reason ${word(input.reason, N9_LOG_REASONS)} ` +
+    `stage ${word(input.stage, N9_LOG_STAGES)} ` +
+    `status ${status} code ${code} session_parts ${parts} ` +
+    `marker ${input.markerPresent ? "present" : "absent"}`
+  );
+}
+
 /**
  * N9. `claims` must come from an access token `getUser()` has just validated
  * (F8). All of:
