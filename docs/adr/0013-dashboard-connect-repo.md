@@ -154,7 +154,7 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
    - `githubRepoId` must exist in this project's snapshot.
    - If `existing`, `productId` must be one of this environment's products, read server-side, and must have no active connection.
 
-   It then dispatches `ops-hub/repo.connect.requested` with `{project_id, github_repo_id, product, start_level, requested_by}`. The event id is deterministic, `connect:<project_id>:<github_repo_id>`, so Inngest drops duplicates within 24 h. The route writes an audit row, `repo.connect.requested`.
+   It then inserts a `repo_connect_requests` row with status `pending` and dispatches `ops-hub/repo.connect.requested` with `{request_id, project_id, github_repo_id, product, start_level, requested_by}`. **The event id is that row's id**, so a double-submit of one request is dropped by Inngest, but a retry after a rejection (for example after the founder ticks the repo on GitHub) is a new request and runs. A deterministic per-repo event id would silently drop that retry for 24 h. The route writes an audit row, `repo.connect.requested`.
 3. The backend function `repo-connect` uses concurrency 1, keyed on `project_id`.
    - **Event checks.** It refuses if `event.data.project_id` is not this backend's own `POLLING_PROJECT_ID`, so a staging event can never act on prod.
    - **Fresh GitHub check.** It re-verifies the installation as in §2.2 step 2, mints a token down-scoped to `metadata: read` for **only** this `repository_ids: [id]`, and calls `GET /repositories/{id}`. The repo must be in the installation, owned by the allowed owner, and not archived or disabled.
@@ -166,9 +166,9 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
      - inserts `audit_log` (`repo.connect`, actor = the dashboard user, payload `{product_id, github_repo_id, repo_full_name, installation_id, start_level}`).
 
      Either all of these commit or none do.
-   - **Outcome.** It records the outcome in a small `repo_connect_requests` status row (`pending` → `connected` or `rejected` + reason code) that the dashboard polls. A rejection also writes an audit row, `repo.connect.rejected`, with the reason code.
+   - **Outcome.** It updates that request's `repo_connect_requests` row (`pending` → `connected` or `rejected` + reason code), which the dashboard polls. A rejection also writes an audit row, `repo.connect.rejected`, with the reason code.
 4. **Idempotency, at three layers:**
-   - the deterministic Inngest event id;
+   - the per-request Inngest event id (a double-submit of one request runs once);
    - concurrency 1 per project;
    - the database. A **unique partial index on `repo_connections (github_repo_id) WHERE status = 'active'`** means one active connection per repo across the whole database. A **unique partial index on `repo_connections (product_id) WHERE status = 'active'`** means one active repo per product, which makes the agents' single-row assumption true.
 
@@ -195,7 +195,14 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
   - add `grant insert (id, name, slug, autonomy_default) on products to ops_hub_app`;
   - add policy `products_insert` `with check (id = current_product_id() and autonomy_default in ('off','detect'))`.
 
-  This means the app **can never create a product above detect**, even with a bug. There is no update or delete policy.
+  There is no update or delete policy on `products`.
+
+- `autonomy_policies`: **revoke INSERT and UPDATE from `ops_hub_app`** and keep SELECT, because the gate (§3.6) reads it.
+  - Today the S1 migration lets `ops_hub_app` write any level, including `full_auto`, and the gate reads this table _before_ `products.autonomy_default`. Without the revoke, the cap on `autonomy_default` would mean nothing.
+  - Nothing in `src/`, `web/`, `scripts/` or `.github/` writes this table today. A grep on 2026-12-12 found one comment only.
+  - Write access returns with the Autonomy-screen ADR (redesign step 5) and its own review. Until then, levels change only by founder-run reviewed SQL.
+
+  Together these mean the app **can never create or raise a product above detect**, even with a bug.
 - New tables: `project_products`, `github_installation_repos` and `repo_connect_requests`. Each has RLS, is scoped by `current_project_id()`, and has DELETE revoked. The one exception is `github_installation_repos`, where delete is allowed so the snapshot can be pruned.
 - **No SECURITY DEFINER functions.** ADR-0011 Appendix (g) must still return no rows. The PR re-runs it.
 - `repo_connections` keeps its invariant: **no token or credential column**.
@@ -250,6 +257,7 @@ The class of bug this section closes is placing a value into a GitHub API URL wi
 
 GitHub cannot do this per repo, so the code does. This is decided here; it is technical.
 - **`mintInstallationToken` changes signature.** It requires `{ repositoryIds: number[], permissions: {...} }`. It sends them in the `access_tokens` POST body, so every token is limited to the one repo and the exact permissions that one operation needs. A call without both fails to compile and is rejected at runtime.
+- **One named exception: `mintListingToken`.** The repo list (§2.2) cannot name repo ids, because the list is how it discovers them. A separate function mints a token with **`metadata: read` only** and no repo ids. It is used only by the refresh function, and the token can read repo names and settings metadata, nothing else.
 - **Read paths:**
   - `repo-inspect` and refresh/connect use `contents: read` and `metadata: read`.
   - `detect-vulnerabilities` uses `security_events: read`, `contents: read` and `metadata: read`. The Dependabot alerts API needs `vulnerability_alerts: read`, and this PR confirms which permission the App already holds.
@@ -297,9 +305,10 @@ The actor is the dashboard user's id, and the payload carries ids and names only
 | Attacker holds | Before sign-in is enforced | After sign-in (and MFA, ADR-0011 PR 8) |
 |---|---|---|
 | The shared basic-auth password only | **Nothing on this screen.** It refuses to run without a member session (§3.1). The existing screens are unchanged (scan, propose for the pinned pilot). | Same: the password alone is only the outer lock. |
-| Password + a stolen member session | n/a | Connect up to the cap of **repos the founder already shared with the App**, at detect or off only. The result is unwanted scans and some cost, all audited under that user. They **cannot**: add repos to the App (a GitHub login is needed); raise autonomy (no route; the RLS `with check` caps at detect); get a token (the dashboard has none); disconnect or move a product (not in v1); reach repos in other accounts (owner check). |
+| Password + a stolen member session | n/a | Connect up to the cap of **repos the founder already shared with the App**, at detect or off only. The result is unwanted scans and some cost, all audited under that user. They **cannot**: add repos to the App (a GitHub login is needed); raise autonomy (no route; the `products` insert policy caps at detect, and `ops_hub_app` has no write grant on `autonomy_policies`, §2.5); get a token (the dashboard has none); disconnect or move a product (not in v1); reach repos in other accounts (owner check). |
 | The App private key (backend compromise) | Write to every installed repo. This is outside this screen. Mitigation: §6 Q2 and key rotation per the runbook. | Same |
 | A malicious repo name or branch on GitHub | Blocked by the shared validator before any URL is built or any row is stored. | Same |
+| A bug or injection in any `ops_hub_app` code path that tries to raise a level | Blocked by the database: no INSERT/UPDATE grant on `autonomy_policies`, and the `products` insert policy only allows `off`/`detect` (§2.5). | Same |
 
 ## 4. Options considered
 
@@ -320,7 +329,7 @@ Every PR needs an independent **Security Lead (Fable)** review. `web/` changes d
 | 0 | This ADR | Security Lead; founder answers §6 | — |
 | 1 | **Token down-scoping + shared validator**: the `mintInstallationToken` signature change, per-path permissions (§3.5), `src/github/repoNames.ts`, and all call sites migrated. No product behaviour change. | Security Lead, QA | — |
 | 2 | **Minimum autonomy gate** (§3.6), plus the founder-run SQL that sets the TTS pilot to `propose`, **applied before deploy** | Security Lead, QA, Production Manager (deploy order) | PR 1 |
-| 3 | **Migration pair** (§2.5) with the pilot backfill and the Appendix (g) re-check. The founder applies it. | Security Lead | — (can run alongside PR 1/2) |
+| 3 | **Migration pair** (§2.5), including the `autonomy_policies` write revoke, with the pilot backfill and the Appendix (g) re-check. The founder applies it. | Security Lead | — (can run alongside PR 1/2) |
 | 4 | **Product registry reads**: Products home, switcher and write routes read `project_products`; `fix-reconcile` and `draft-pr` read it instead of env lists; env stays as an empty-table fallback | Security Lead, QA | PR 2 **and** PR 3. This order matters: product lists must not widen before the gate exists. |
 | 5 | **Backend functions** `github-installation-repos-refresh` and `repo-connect` (§2.2–2.3), with unit tests for every rejection path and the injection cases | Security Lead, QA | PR 1, 3 |
 | 6 | **Dashboard wizard + routes** behind `CONNECT_REPO_ENABLED` (default **off**, Coolify env, never a `feature_flags` row). Refuses under `DASHBOARD_AUTH=off`. | Security Lead, QA, Frontend | PR 4, 5; ADR-0011 PR 6 (user as audit actor) |
@@ -363,6 +372,8 @@ Decided here by the Tech Lead, and not founder questions:
 | Prod and staging share a DB, so a product leaks across environments | Low | Medium | The `project_products` registry, and the backend refuses events for another project. v1 is enabled on staging only. |
 | Inngest or LLM cost grows with repos | Medium | Low–Medium | Cap of 5; the cost per product view (redesign step 4); the Inngest usage review threshold of ~35k/month |
 | A slow sign-in rollout delays the screen | Medium | Low | PRs 1–6 merge behind the flag meanwhile; manual SQL (Option A) stays available |
+| App code writes an `autonomy_policies` row above detect, overriding the capped `autonomy_default` | Low (after PR 3) | High | PR 3 revokes INSERT/UPDATE from `ops_hub_app` (§2.5); the Appendix-style post-apply check asserts the grant is gone |
+| A connect is retried after a rejection and silently dropped | Low (per-request event id) | Low | §2.3: event id = request row id, not a per-repo id |
 | The Dependabot alerts permission name differs from the assumption in §3.5 | Medium | Low (a scan fails closed with a clear error) | PR 1 confirms it against GitHub docs and a staging run before merge |
 
 ## What we did not do, and why
@@ -370,6 +381,6 @@ Decided here by the Tech Lead, and not founder questions:
 - **SECURITY DEFINER `list_products` and `connect_repo` functions** (the 2026-12-06 design). Rejected: ADR-0011 Appendix (g) requires none in `public`, because EXECUTE flows to `PUBLIC`. Under RLS, a server-generated id plus the `with check` insert policy gives the same atomicity.
 - **A free-text "owner/repo" field.** Rejected: it is the injection surface itself, and it lets the client name a repo the App can't see.
 - **Accepting `installation_id` from the browser or a redirect.** Rejected: it is spoofable, and backend config is the only source.
-- **Letting the screen set *propose* or above.** Rejected: that belongs to the Autonomy screen's own ADR and review, and RLS blocks it anyway.
+- **Letting the screen set *propose* or above.** Rejected: that belongs to the Autonomy screen's own ADR and review. The database blocks it anyway once PR 3 lands: the `products` insert policy caps at detect, and `ops_hub_app` loses its write grant on `autonomy_policies`.
 - **An environment column on `products`.** Rejected in favour of `project_products`. That table reuses the existing project GUC and RLS axis and allows a product per environment later without changing every agent query.
 - **Storing installation tokens or a refresh cache.** Rejected: the standing invariant is "minted per operation, never persisted".
