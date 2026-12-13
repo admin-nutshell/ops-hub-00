@@ -100,8 +100,8 @@ export const N9_LOG_STAGES = [
   "claims_unreadable",
   "thrown",
 ] as const;
+// "unavailable" is returned before the read, never logged, so it is not listed.
 const N9_LOG_REASONS = [
-  "unavailable",
   "no_session",
   "no_marker",
   "marker_mismatch",

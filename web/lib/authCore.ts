@@ -135,18 +135,6 @@ export async function validateSession(
 }
 
 /**
- * The validated session's user id and token claims, for the N9 gate (PR 4b).
- * Same rule as validateSession: claims are read only from an access token
- * that `getUser(token)` has just validated server-side. Any error → null.
- */
-export async function readValidatedClaims(
-  supabase: SupabaseClient
-): Promise<{ userId: string; claims: AccessTokenClaims } | null> {
-  const r = await readValidatedClaimsDetailed(supabase);
-  return r.ok ? { userId: r.userId, claims: r.claims } : null;
-}
-
-/**
  * Why a validated-claims read failed, for the N9 refusal log line. `stage` is
  * a fixed word; `status`/`code` are the shape-checked HTTP status and GoTrue
  * code only (signInErrorLogFields), never a message or any credential.
@@ -160,6 +148,12 @@ export type ClaimsRead =
       code: string;
     };
 
+/**
+ * The validated session's user id and token claims, for the N9 gate (PR 4b).
+ * Same rule as validateSession: claims are read only from an access token
+ * that `getUser(token)` has just validated server-side. Any failure is
+ * returned with its stage instead of a bare null.
+ */
 export async function readValidatedClaimsDetailed(supabase: SupabaseClient): Promise<ClaimsRead> {
   try {
     const { data: sessionData } = await supabase.auth.getSession();

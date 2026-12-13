@@ -83,6 +83,17 @@ describe("N9 refusal log rate limiting (same call web/lib/auth.ts makes)", () =>
     now += 24 * 60 * 60 * 1000;
     expect(t.shouldAudit("n9_refused", "no_marker")).toBe(true);
   });
+
+  it("keys on reason|stage so anonymous no-cookie traffic cannot mask informative stages (R1)", () => {
+    const t = new AuthThrottle(DEFAULT_LIMITS, () => 1_000_000);
+    expect(t.shouldAudit("n9_refused", "no_session|no_stored_session")).toBe(true);
+    // Flood of anonymous traffic: same key, suppressed.
+    expect(t.shouldAudit("n9_refused", "no_session|no_stored_session")).toBe(false);
+    // The informative stage for the same reason still logs.
+    expect(t.shouldAudit("n9_refused", "no_session|user_check_refused")).toBe(true);
+    expect(t.shouldAudit("n9_refused", "no_session|claims_unreadable")).toBe(true);
+    expect(t.shouldAudit("n9_refused", "no_session|thrown")).toBe(true);
+  });
 });
 
 describe("wiring (source checks; web/ is not importable under root vitest)", () => {
@@ -93,11 +104,23 @@ describe("wiring (source checks; web/ is not importable under root vitest)", () 
   it("logs only inside the refusal branch, behind the throttle, via the formatter", () => {
     expect(gateBody.match(/console\.error\(/g)).toHaveLength(1);
     expect(gateBody).toMatch(
-      /if \(authThrottle\(\)\.shouldAudit\("n9_refused", reason\)\) \{\n\s+console\.error\(\n\s+formatN9RefusalLine\(/
+      /if \(authThrottle\(\)\.shouldAudit\("n9_refused", reason \+ "\|" \+ stage\)\) \{\n\s+console\.error\(\n\s+formatN9RefusalLine\(/
     );
     expect(gateBody.indexOf("formatN9RefusalLine(")).toBeGreaterThan(
       gateBody.indexOf("if (!gate.ok || !v) {")
     );
+  });
+
+  it("pins the refusal condition and the call-site arguments (R2)", () => {
+    expect(gateBody).toContain("if (!gate.ok || !v) {");
+    expect(gateBody).toContain('const stage = read.ok ? "ok" : read.stage;');
+    // code/status come only from the read result, never from the marker or a cookie.
+    expect(gateBody).toContain('status: read.ok ? "-" : read.status,');
+    expect(gateBody).toContain('code: read.ok ? "-" : read.code,');
+    expect(gateBody).toContain("markerPresent: !!marker,");
+    expect(gateBody).not.toMatch(/(?:code|status|reason|stage):\s*marker/);
+    const core2 = core.slice(core.indexOf("export async function readValidatedClaimsDetailed"));
+    expect(core2).toContain("claims.sub !== data.user.id");
   });
 
   it("the gate decision is unchanged: same refusal and success returns", () => {

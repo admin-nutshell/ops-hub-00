@@ -108,14 +108,17 @@ export async function setPasswordGate(): Promise<
   // audited and throttled per user, not lumped into the anonymous bucket (F5).
   if (!gate.ok || !v) {
     const reason = gate.ok ? "no_session" : gate.reason;
-    // Diagnosability: a refusal at page load is otherwise invisible (only the
-    // action audits). Fixed words and counts only; at most one line per
-    // reason per throttle window, so an anonymous visitor cannot flood the log.
-    if (authThrottle().shouldAudit("n9_refused", reason)) {
+    const stage = read.ok ? "ok" : read.stage;
+    // Diagnosability: a refusal is otherwise invisible (the page and the
+    // action at authActions.ts both call this gate, and neither audits the
+    // reason). Fixed words and counts only; at most one line per reason+stage
+    // per throttle window. Keyed on both so anonymous no-cookie traffic
+    // (no_session + no_stored_session) cannot mask the informative stages.
+    if (authThrottle().shouldAudit("n9_refused", reason + "|" + stage)) {
       console.error(
         formatN9RefusalLine({
           reason,
-          stage: read.ok ? "ok" : read.stage,
+          stage,
           status: read.ok ? "-" : read.status,
           code: read.ok ? "-" : read.code,
           sessionParts: held.filter((c) => isAuthCookieName(c.name, cfg.cookieName ?? "")).length,
