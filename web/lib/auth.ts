@@ -1,18 +1,19 @@
 import "server-only";
 import { cache } from "react";
 import { cookies } from "next/headers";
-import { authPagesAvailable } from "../../src/http/dashboardAuth";
+import { authPagesAvailable, isAuthCookieName } from "../../src/http/dashboardAuth";
 import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembership";
-import { checkSetPasswordGate } from "../../src/http/dashboardEmailLink";
+import { checkSetPasswordGate, formatN9RefusalLine } from "../../src/http/dashboardEmailLink";
 import { readDisplayName } from "../../src/http/dashboardProfile";
 import {
   authPool,
+  authThrottle,
   consumedSessions,
   createAuthClient,
   getAuthConfig,
   markerCookieName,
   readAccountDetails,
-  readValidatedClaims,
+  readValidatedClaimsDetailed,
   validateSession,
   type CookieAdapter,
 } from "./authCore";
@@ -92,8 +93,10 @@ export async function setPasswordGate(): Promise<
   } catch {
     return { ok: false, reason: "unavailable", userId: null };
   }
-  const v = await readValidatedClaims(supabase);
-  const marker = jar.getAll().find((c) => c.name === markerName)?.value ?? null;
+  const read = await readValidatedClaimsDetailed(supabase);
+  const v = read.ok ? { userId: read.userId, claims: read.claims } : null;
+  const held = jar.getAll();
+  const marker = held.find((c) => c.name === markerName)?.value ?? null;
   const gate = checkSetPasswordGate({
     claims: v?.claims ?? null,
     marker,
@@ -104,7 +107,23 @@ export async function setPasswordGate(): Promise<
   // A refused but validated session still names its user, so the refusal is
   // audited and throttled per user, not lumped into the anonymous bucket (F5).
   if (!gate.ok || !v) {
-    return { ok: false, reason: gate.ok ? "no_session" : gate.reason, userId: v?.userId ?? null };
+    const reason = gate.ok ? "no_session" : gate.reason;
+    // Diagnosability: a refusal at page load is otherwise invisible (only the
+    // action audits). Fixed words and counts only; at most one line per
+    // reason per throttle window, so an anonymous visitor cannot flood the log.
+    if (authThrottle().shouldAudit("n9_refused", reason)) {
+      console.error(
+        formatN9RefusalLine({
+          reason,
+          stage: read.ok ? "ok" : read.stage,
+          status: read.ok ? "-" : read.status,
+          code: read.ok ? "-" : read.code,
+          sessionParts: held.filter((c) => isAuthCookieName(c.name, cfg.cookieName ?? "")).length,
+          markerPresent: !!marker,
+        })
+      );
+    }
+    return { ok: false, reason, userId: v?.userId ?? null };
   }
   return { ok: true, type: gate.type, userId: v.userId, sessionId: gate.sessionId };
 }
