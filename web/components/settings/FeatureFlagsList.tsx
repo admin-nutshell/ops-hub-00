@@ -46,18 +46,18 @@ function FeatureFlagRow({ flag }: { flag: FeatureFlagListItem }) {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[12.5px] font-[600] text-text">{flag.flagKey}</span>
-          <span className="rounded-full border border-border-soft px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-text-faint">
+          <span className="font-mono text-meta font-[600] text-text">{flag.flagKey}</span>
+          <span className="rounded-full border border-border-soft px-2 py-0.5 font-mono text-label uppercase tracking-[0.06em] text-text-faint">
             {flag.environment}
           </span>
         </div>
         {flag.description ? (
-          <span className="text-xs text-text-muted">{flag.description}</span>
+          <span className="text-meta text-text-muted">{flag.description}</span>
         ) : null}
       </div>
 
       <div className="flex flex-wrap items-end gap-3">
-        <label className="flex items-center gap-2 text-xs text-text-muted" htmlFor={`ff-enabled-${flag.id}`}>
+        <label className="flex items-center gap-2 text-meta text-text-muted" htmlFor={`ff-enabled-${flag.id}`}>
           <input
             id={`ff-enabled-${flag.id}`}
             type="checkbox"
@@ -68,7 +68,7 @@ function FeatureFlagRow({ flag }: { flag: FeatureFlagListItem }) {
           Enabled
         </label>
 
-        <label className="flex flex-col gap-1 text-xs text-text-muted" htmlFor={`ff-rollout-${flag.id}`}>
+        <label className="flex flex-col gap-1 text-meta text-text-muted" htmlFor={`ff-rollout-${flag.id}`}>
           Rollout %
           <input
             id={`ff-rollout-${flag.id}`}
@@ -79,14 +79,14 @@ function FeatureFlagRow({ flag }: { flag: FeatureFlagListItem }) {
             step={1}
             value={rollout}
             onChange={(e) => setRollout(e.target.value)}
-            className="w-20 rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 font-mono text-[12.5px] text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            className="w-20 rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 font-mono text-body text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           />
         </label>
 
         <button
           type="submit"
           disabled={status.kind === "saving"}
-          className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-lg bg-accent px-3 py-1.5 text-meta font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Save
         </button>
@@ -107,7 +107,7 @@ function FeatureFlagRow({ flag }: { flag: FeatureFlagListItem }) {
 export function FeatureFlagsList({ flags }: { flags: FeatureFlagListItem[] }) {
   if (flags.length === 0) {
     return (
-      <div className="px-[22px] py-[17px] text-xs text-text-muted">
+      <div className="px-[22px] py-[17px] text-meta text-text-muted">
         No feature flags exist for this project yet. Creating a flag is a Tech-Lead/migration
         action (see <code className="font-mono">docs/engineering/feature-flags.md</code>) — this
         console can only toggle flags that already exist.

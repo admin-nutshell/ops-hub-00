@@ -12,13 +12,13 @@ export async function SystemHealthPanel() {
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-card">
       <div className="border-b border-border-soft px-[22px] py-[17px]">
-        <h2 className="text-[13px] font-[650]">System health</h2>
+        <h2 className="text-heading font-[650]">System health</h2>
       </div>
       <div>
         {services.map((s) => (
           <div
             key={s.name}
-            className="flex items-center justify-between border-b border-border-soft px-[22px] py-[13px] text-[12.5px] last:border-none"
+            className="flex items-center justify-between border-b border-border-soft px-[22px] py-[13px] text-meta last:border-none"
           >
             <div className="flex items-center gap-[9px]">
               <span
@@ -32,7 +32,7 @@ export async function SystemHealthPanel() {
               />
               {s.name}
             </div>
-            <div className="font-mono text-[11px] text-text-faint tabular-nums">{s.detail}</div>
+            <div className="font-mono text-meta text-text-faint tabular-nums">{s.detail}</div>
           </div>
         ))}
       </div>

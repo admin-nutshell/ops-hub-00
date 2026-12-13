@@ -81,20 +81,20 @@ export function ModelRoutingForm({
       className="flex flex-col gap-3 border-b border-border-soft px-[22px] py-[17px] last:border-none"
     >
       <div className="flex items-center justify-between">
-        <h3 className="text-[13px] font-[650]">{FUNCTION_LABEL[functionKey]}</h3>
-        <span className="font-mono text-[10.5px] text-text-faint">
+        <h3 className="text-body font-[650]">{FUNCTION_LABEL[functionKey]}</h3>
+        <span className="font-mono text-meta text-text-faint">
           {hasOverride ? "override set" : "no override — using deploy default"}
         </span>
       </div>
 
       <div className="flex flex-wrap items-end gap-3">
-        <label className="flex flex-col gap-1 text-xs text-text-muted" htmlFor={`${formId}-primary`}>
+        <label className="flex flex-col gap-1 text-meta text-text-muted" htmlFor={`${formId}-primary`}>
           Primary model
           <select
             id={`${formId}-primary`}
             value={primary}
             onChange={(e) => setPrimary(e.target.value)}
-            className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-[12.5px] text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-body text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             <option value="" disabled>
               Select a model…
@@ -108,13 +108,13 @@ export function ModelRoutingForm({
         </label>
 
         {allowedFallback ? (
-          <label className="flex flex-col gap-1 text-xs text-text-muted" htmlFor={`${formId}-fallback`}>
+          <label className="flex flex-col gap-1 text-meta text-text-muted" htmlFor={`${formId}-fallback`}>
             Fallback model
             <select
               id={`${formId}-fallback`}
               value={fallback}
               onChange={(e) => setFallback(e.target.value)}
-              className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-[12.5px] text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              className="rounded-lg border border-border bg-surface-raised px-2.5 py-1.5 text-body text-text focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <option value={NO_FALLBACK}>No fallback</option>
               {allowedFallback.map((model) => (
@@ -129,7 +129,7 @@ export function ModelRoutingForm({
         <button
           type="submit"
           disabled={status.kind === "saving"}
-          className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-lg bg-accent px-3 py-1.5 text-meta font-[600] text-[#0a0d1a] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Save
         </button>

@@ -39,6 +39,31 @@
   --color-triaged: #6535c9;
   --color-triaged-text: #5321b8;
 
+  /* Type scale: the ONE place that controls dashboard text size. Components
+     use these utilities (text-label, text-meta, ...) instead of px values.
+     rem-based, so they follow the browser's font-size setting.
+       label   12px  uppercase column heads, badges, chips (never prose)
+       meta    14px  secondary text: captions, help, timestamps, table detail
+       body    16px  primary text: paragraphs, table cells, alerts
+       heading 20px  card / section titles
+       page    30px  page title (h1)
+       stat    28px  small key number (stat tiles inside a card)
+       metric  32px  large key number (summary metric cards) */
+  --text-label: 0.75rem;
+  --text-label--line-height: 1rem;
+  --text-meta: 0.875rem;
+  --text-meta--line-height: 1.375rem;
+  --text-body: 1rem;
+  --text-body--line-height: 1.5rem;
+  --text-heading: 1.25rem;
+  --text-heading--line-height: 1.75rem;
+  --text-page: 1.875rem;
+  --text-page--line-height: 2.25rem;
+  --text-stat: 1.75rem;
+  --text-stat--line-height: 2.25rem;
+  --text-metric: 2rem;
+  --text-metric--line-height: 2.5rem;
+
   --font-sans:
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", ui-monospace, monospace;
@@ -90,6 +115,32 @@ body {
   background: var(--color-bg);
   color: var(--color-text);
   font-family: var(--font-sans);
+}
+
+/* Base text is 16px (1rem), set explicitly so no ancestor can shrink it. */
+html {
+  font-size: 100%;
+}
+body {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+/* TopBar.tsx markup is pinned byte-for-byte by a guard test
+   (src/http/__tests__/adr0011Pr4Web.test.ts), so its type sizes are set here,
+   not in the JSX. These arbitrary-size classes appear ONLY in TopBar after the
+   typography pass (every other component uses the scale above), so remapping
+   them here scales TopBar's brand name, scope line and right-hand meta text
+   to the same scale: meta text 14px, brand name 18px. The 32px OH logo tile
+   keeps its 13px initials (decorative, aria-visible text is the h1). */
+.text-\[11px\],
+.text-\[11\.5px\] {
+  font-size: var(--text-meta);
+  line-height: var(--text-meta--line-height);
+}
+.text-\[15\.5px\] {
+  font-size: 1.125rem;
+  line-height: 1.5rem;
 }
 
 body {

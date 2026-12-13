@@ -54,8 +54,8 @@ export async function VulnFindingsPanel() {
     <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-card">
       <div className="flex items-start justify-between gap-4 border-b border-border-soft px-[22px] py-[17px]">
         <div>
-          <h2 className="text-[13px] font-[650]">Vulnerability findings (pilot)</h2>
-          <p className="mt-1 max-w-[560px] text-xs text-text-muted">
+          <h2 className="text-heading font-[650]">Vulnerability findings (pilot)</h2>
+          <p className="mt-1 max-w-[560px] text-meta text-text-muted">
             Sourced live from GitHub&apos;s own Dependabot and code-scanning alert APIs for the
             connected repo. A finding a human has already triaged or dismissed keeps that state
             across re-scans — re-scanning only refreshes severity/title/detail, never state.
@@ -72,7 +72,7 @@ export async function VulnFindingsPanel() {
           />
         </div>
       ) : view.findings.length === 0 ? (
-        <div className="px-[22px] py-5 text-[12.5px] leading-[1.6] text-text-muted">
+        <div className="px-[22px] py-5 text-meta leading-[1.6] text-text-muted">
           No vulnerability findings recorded yet. This can mean a scan hasn&apos;t run, a scan ran
           and genuinely found nothing, or a scan skipped (e.g. no repo connected, or this
           product&apos;s detection source is suspended) — a dispatch confirms Inngest accepted the
@@ -85,13 +85,13 @@ export async function VulnFindingsPanel() {
           aria-label="Vulnerability findings list"
           className="max-h-[460px] overflow-y-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
-          <table className="w-full min-w-[640px] border-collapse text-sm">
+          <table className="w-full min-w-[640px] border-collapse text-body">
             <thead>
               <tr>
                 {["Severity", "Finding", "State", "Detected", "Actions"].map((h) => (
                   <th
                     key={h}
-                    className="sticky top-0 border-b border-border-soft bg-surface px-[22px] py-[11px] text-left text-[10.5px] font-[650] tracking-[0.06em] text-text-faint uppercase whitespace-nowrap"
+                    className="sticky top-0 border-b border-border-soft bg-surface px-[22px] py-[11px] text-left text-label font-[650] tracking-[0.06em] text-text-faint uppercase whitespace-nowrap"
                   >
                     {h}
                   </th>
@@ -106,27 +106,27 @@ export async function VulnFindingsPanel() {
                 >
                   <td className="px-[22px] py-[13px] align-top">
                     <span
-                      className={`inline-flex rounded-md px-2.5 py-[3px] text-[11px] font-[650] uppercase tracking-[0.04em] whitespace-nowrap ${SEVERITY_BADGE[f.severity] ?? "bg-surface-raised text-text-faint"}`}
+                      className={`inline-flex rounded-md px-2.5 py-[3px] text-label font-[650] uppercase tracking-[0.04em] whitespace-nowrap ${SEVERITY_BADGE[f.severity] ?? "bg-surface-raised text-text-faint"}`}
                     >
                       {f.severity}
                     </span>
                   </td>
                   <td className="px-[22px] py-[13px] align-top">
-                    <div className="text-[12.5px] text-text">{f.title}</div>
+                    <div className="text-meta text-text">{f.title}</div>
                     {f.packageName ? (
-                      <div className="mt-0.5 font-mono text-[10.5px] text-text-faint">
+                      <div className="mt-0.5 font-mono text-meta text-text-faint">
                         {f.packageName}
                       </div>
                     ) : null}
                   </td>
                   <td className="px-[22px] py-[13px] align-top">
                     <span
-                      className={`inline-flex rounded-md px-2.5 py-[3px] text-[11px] font-[650] whitespace-nowrap ${STATE_BADGE[f.state] ?? "bg-surface-raised text-text-muted"}`}
+                      className={`inline-flex rounded-md px-2.5 py-[3px] text-label font-[650] whitespace-nowrap ${STATE_BADGE[f.state] ?? "bg-surface-raised text-text-muted"}`}
                     >
                       {f.state}
                     </span>
                   </td>
-                  <td className="px-[22px] py-[13px] align-top font-mono text-xs text-text-muted">
+                  <td className="px-[22px] py-[13px] align-top font-mono text-meta text-text-muted">
                     <span title={new Date(f.createdAt).toLocaleString()}>
                       {formatRelativeAge(f.createdAt)}
                     </span>

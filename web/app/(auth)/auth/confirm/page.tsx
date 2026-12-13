@@ -26,17 +26,17 @@ export default async function ConfirmPage({
   return (
     <main className="mx-auto flex max-w-[380px] flex-col gap-5 px-8 pt-24">
       <div>
-        <h1 className="text-[17px] font-[650]">Ops Hub</h1>
-        <p className="text-[13px] text-text-faint">
+        <h1 className="text-page font-[650]">Ops Hub</h1>
+        <p className="text-meta text-text-faint">
           {input.ok && input.value.type === "invite"
             ? "Accept your invitation and choose a password."
             : "Reset your password."}
         </p>
       </div>
       {!available ? (
-        <p className="text-[14px] text-text-faint">This is not available right now.</p>
+        <p className="text-body text-text-faint">This is not available right now.</p>
       ) : !input.ok ? (
-        <p className="text-[14px] text-text-faint">
+        <p className="text-body text-text-faint">
           This link is invalid or has expired. Ask for a new one.
         </p>
       ) : (
