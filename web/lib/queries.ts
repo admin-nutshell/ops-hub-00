@@ -21,7 +21,13 @@ import {
 } from "../../src/metrics/dashboard";
 import { getRepoSnapshotView } from "../../src/metrics/repoInspect";
 import { getVulnFindingsView } from "../../src/metrics/vulnDetect";
-import { DASHBOARD_PROJECT_ID, DASHBOARD_TENANT_ID, DASHBOARD_PRODUCT_ID } from "./project";
+import { getProductsHome } from "../../src/metrics/productsHome";
+import {
+  DASHBOARD_PROJECT_ID,
+  DASHBOARD_TENANT_ID,
+  DASHBOARD_PRODUCT_ID,
+  DASHBOARD_VISIBLE_PRODUCT_IDS,
+} from "./project";
 
 // Same connection convention as every Inngest function in this codebase:
 // createLazyPool(envVar) — lazily constructs a `pg` Pool the first time it's
@@ -88,3 +94,8 @@ export const loadRepoSnapshotView = () => getRepoSnapshotView(pool(), DASHBOARD_
 // Product-domain reboot (S2) — vulnerability findings panel read. Same
 // DASHBOARD_PRODUCT_ID axis as loadRepoSnapshotView above.
 export const loadVulnFindingsView = () => getVulnFindingsView(pool(), DASHBOARD_PRODUCT_ID);
+
+// Dashboard redesign step 1 — Products home (read-only). Reads one summary per
+// product the SERVER pins as visible (DASHBOARD_VISIBLE_PRODUCT_IDS); no
+// request input reaches this call.
+export const loadProductsHome = () => getProductsHome(pool(), DASHBOARD_VISIBLE_PRODUCT_IDS);
