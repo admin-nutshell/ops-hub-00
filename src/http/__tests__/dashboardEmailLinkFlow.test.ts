@@ -379,6 +379,9 @@ describe("runSetPassword", () => {
       }
     );
     expect(err.calls).toContainEqual(["revokeSession"]);
+    // Fixed-shape log line, no details; the non-member path stays silent.
+    expect(err.logs).toEqual(["[dashboard-auth] membership check failed"]);
+    expect(no.logs).toEqual([]);
   });
 
   it("validates the new password before claiming or calling Supabase", async () => {

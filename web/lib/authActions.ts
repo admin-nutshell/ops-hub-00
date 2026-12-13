@@ -260,7 +260,7 @@ const SETPW_TOO_LONG = "That password is too long (72 bytes maximum).";
 const SETPW_MISMATCH = "The two passwords do not match.";
 const SETPW_REJECTED = "That password cannot be used. Choose a different one.";
 const SETPW_NO_ACCESS =
-  "Your password is set, but this account does not have access to this dashboard yet.";
+  "Your password is set, but this account does not have access to this dashboard yet. You have been signed out. Ask the owner to give you access, then sign in.";
 
 /**
  * POST half of /auth/confirm (C4). Consumes the email-link token with
