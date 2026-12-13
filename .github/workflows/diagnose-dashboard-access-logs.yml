@@ -1,0 +1,383 @@
+name: Diagnose dashboard access logs and TRUST_XFF preconditions (read-only)
+
+# Read-only diagnostic. Automates two documented checks and CHANGES NOTHING:
+#   1. docs/runbooks/dashboard-auth.md section 2, Step A (is Traefik access
+#      logging on, where it writes, format, buffering, Traefik version, any
+#      per-router accessLogs label on the staging dashboard app) and Step C
+#      (the marker-request test with a positive control).
+#   2. ADR-0011 PR 4 precondition 1 (DASHBOARD_TRUST_XFF=rightmost proof):
+#      (1) the staging dashboard container publishes no host port,
+#      (2) DNS for the dashboard host resolves straight to the Coolify server
+#          with no CDN or proxy in front of it.
+#
+# Mechanism (same as t104-diagnose-staging-alias-resolution.yml and the other
+# diagnose-*.yml workflows): SSH to the Coolify host with SSH_PRIVATE_KEY and
+# VPS_HOST for docker inspect / docker exec / docker logs, plus the Coolify API
+# with COOLIFY_API_TOKEN for the app's stored labels and port mappings.
+#
+# Safety: workflow_dispatch only, no pull_request trigger, contents: read, no
+# third-party actions (nothing to pin), a concurrency group, no secret or
+# unfiltered config is ever printed (proxy flags and labels are filtered to the
+# access-log related ones, the server address is never printed). The only
+# traffic with a side effect is Step C: a handful of plain GET requests to the
+# staging dashboard host, which add a few lines to the proxy access log. They
+# touch no Supabase and no data. Untick "run_marker_test" to skip them.
+#
+# Output: PASS / FAIL / UNKNOWN (or RECORDED for plain facts) per item in the
+# job summary. The job fails only if an item is FAIL.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_marker_test:
+        description: "Also run runbook Step C (a few plain GET requests to the staging dashboard host, then a grep of the proxy log). Read-only apart from the log lines those requests add."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnose-dashboard-access-logs
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  DASHBOARD_UUID: "r14c3p7jzwo4wxyprd4yxyev"
+  DASHBOARD_HOST: "ops-dashboard-staging.inatechshell.ca"
+  PROXY_CONTAINER: "coolify-proxy"
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COOLIFY_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+    steps:
+      - name: Setup SSH key and helpers
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          : > "$RUNNER_TEMP/results.tsv"
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          # shellcheck shell=bash
+          r() {
+            ssh -n -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o BatchMode=yes \
+              -o LogLevel=ERROR -o ConnectTimeout=10 "haytham@${VPS_HOST}" "$@"
+          }
+          # res <id> <PASS|FAIL|UNKNOWN|RECORDED> <detail>   (detail: no secrets)
+          res() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RUNNER_TEMP/results.tsv"; }
+          LIB
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "$(r 'echo ok' 2>/dev/null)" = "ok" ]; then
+            echo "SSH_OK=yes" >> "$GITHUB_ENV"
+            echo "SSH to the Coolify host: ok"
+          else
+            echo "SSH_OK=no" >> "$GITHUB_ENV"
+            echo "SSH to the Coolify host: FAILED (items needing SSH will be UNKNOWN)"
+          fi
+
+      - name: Step A - proxy access-log configuration and Traefik version
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "${SSH_OK:-no}" != "yes" ]; then
+            for i in A1-logging A2-filepath A3-format A4-buffering A5-version; do res "$i" UNKNOWN "no SSH access to the Coolify host"; done
+            exit 0
+          fi
+
+          CMD_JSON=$(r "docker inspect ${PROXY_CONTAINER} --format '{{json .Config.Cmd}}'" 2>/dev/null)
+          if ! echo "$CMD_JSON" | jq -e 'type=="array"' >/dev/null 2>&1; then
+            for i in A1-logging A2-filepath A3-format A4-buffering; do res "$i" UNKNOWN "could not read ${PROXY_CONTAINER} command line"; done
+          else
+            # Only access-log / forwarded-header flags are ever kept: the full
+            # command line can hold an ACME email or other private values.
+            FLAGS=$(echo "$CMD_JSON" | jq -r '.[]? | select(test("^--(accesslog|entrypoints\\..*\\.(forwardedheaders|proxyprotocol))";"i"))')
+            echo "=== proxy flags (filtered to accesslog / forwardedheaders / proxyprotocol) ==="
+            echo "${FLAGS:-(none)}"
+            echo "$FLAGS" > "$RUNNER_TEMP/proxy_flags.txt"
+
+            if echo "$FLAGS" | grep -qiE '^--accesslog=false$'; then
+              res A1-logging RECORDED "access logging explicitly OFF (--accesslog=false)"
+            elif echo "$FLAGS" | grep -qiE '^--accesslog(=true)?$|^--accesslog\.'; then
+              res A1-logging RECORDED "access logging ON"
+            else
+              res A1-logging RECORDED "no --accesslog flag found: OFF by default (a static traefik.yml, if any, was not read)"
+            fi
+
+            FP=$(echo "$FLAGS" | sed -n 's/^--accesslog\.filepath=//Ip' | head -1)
+            if [ -n "$FP" ]; then
+              if echo "$FP" | grep -qE '^/[A-Za-z0-9._/-]+$'; then
+                res A2-filepath RECORDED "file: $FP"
+                echo "$FP" > "$RUNNER_TEMP/accesslog_path.txt"
+              else
+                res A2-filepath UNKNOWN "filepath has unexpected characters, not used"
+              fi
+            else
+              res A2-filepath RECORDED "no filepath: access lines (if any) go to container output (docker logs)"
+            fi
+
+            FMT=$(echo "$FLAGS" | sed -n 's/^--accesslog\.format=//Ip' | head -1)
+            res A3-format RECORDED "${FMT:-common (unset)}"
+            BUF=$(echo "$FLAGS" | sed -n 's/^--accesslog\.bufferingsize=//Ip' | head -1)
+            if echo "${BUF:-0}" | grep -qE '^[0-9]+$'; then
+              res A4-buffering RECORDED "${BUF:-0} (0 or unset = unbuffered)"
+              echo "${BUF:-0}" > "$RUNNER_TEMP/buffering.txt"
+            else
+              res A4-buffering UNKNOWN "bufferingsize not numeric"
+            fi
+          fi
+
+          VER_OUT=$(r "docker exec ${PROXY_CONTAINER} traefik version" 2>/dev/null)
+          VER=$(echo "$VER_OUT" | sed -n 's/^Version:[[:space:]]*//p' | head -1)
+          if echo "$VER" | grep -qE '^[0-9]+\.[0-9]+'; then
+            if [ "$(printf '%s\n3.2.0\n' "$VER" | sort -V | head -1)" = "3.2.0" ]; then
+              SUP="per-router accessLogs label supported (>= 3.2)"
+            else
+              SUP="per-router accessLogs label NOT supported (< 3.2): Step B option 2 only"
+            fi
+            res A5-version RECORDED "Traefik v${VER}; ${SUP}"
+          else
+            res A5-version UNKNOWN "could not read Traefik version"
+          fi
+
+      - name: Step A - per-router accessLogs label on the staging dashboard app
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/lib.sh"
+          # 1) Labels stored in Coolify for the app (custom_labels, base64).
+          HTTP=$(curl -s --max-time 30 -o "$RUNNER_TEMP/app.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$DASHBOARD_UUID")
+          API_HITS=""
+          API_OK=0
+          if [ "$HTTP" = "200" ] && jq -e . "$RUNNER_TEMP/app.json" >/dev/null 2>&1; then
+            API_OK=1
+            API_HITS=$(jq -r '.custom_labels // ""' "$RUNNER_TEMP/app.json" | base64 -d 2>/dev/null \
+              | grep -iE 'observability|accesslog' || true)
+            echo "Coolify app status: $(jq -r '.status // "?"' "$RUNNER_TEMP/app.json")"
+            echo "ports_mappings configured in Coolify: $(jq -r '.ports_mappings // "(none)"' "$RUNNER_TEMP/app.json")"
+          else
+            echo "Coolify API answered HTTP $HTTP for the dashboard app"
+          fi
+
+          # 2) Labels actually on the running container (what Traefik reads).
+          CT_HITS=""
+          CT_OK=0
+          if [ "${SSH_OK:-no}" = "yes" ]; then
+            CN=$(r "docker ps --filter name=${DASHBOARD_UUID} --format '{{.Names}}'" 2>/dev/null | head -1)
+            if echo "$CN" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+              LJ=$(r "docker inspect ${CN} --format '{{json .Config.Labels}}'" 2>/dev/null)
+              if echo "$LJ" | jq -e 'type=="object"' >/dev/null 2>&1; then
+                CT_OK=1
+                CT_HITS=$(echo "$LJ" | jq -r 'to_entries[] | select(.key|test("observability|accesslog";"i")) | "\(.key)=\(.value)"')
+              fi
+            fi
+          fi
+
+          echo "=== accessLogs / observability labels (stored in Coolify) ==="
+          echo "${API_HITS:-(none)}"
+          echo "=== accessLogs / observability labels (on running container) ==="
+          echo "${CT_HITS:-(none)}"
+
+          if [ -n "$CT_HITS$API_HITS" ]; then
+            res A6-router-label RECORDED "label(s) present: container=$([ -n "$CT_HITS" ] && echo yes || echo no), coolify=$([ -n "$API_HITS" ] && echo yes || echo no) (values in the job log; confirm it is =false on BOTH http and https routers)"
+          elif [ "$CT_OK" = 1 ] && [ "$API_OK" = 1 ]; then
+            res A6-router-label RECORDED "no per-router accessLogs label on the app or its running container"
+          elif [ "$CT_OK" = 1 ] || [ "$API_OK" = 1 ]; then
+            res A6-router-label UNKNOWN "none found, but only one of (Coolify API, running container) could be read"
+          else
+            res A6-router-label UNKNOWN "could not read the app's labels (API and container both unavailable; is the staging dashboard stopped?)"
+          fi
+
+      - name: TRUST_XFF precondition 1 - dashboard container publishes no host port
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "${SSH_OK:-no}" != "yes" ]; then
+            res P1-no-host-port UNKNOWN "no SSH access to the Coolify host"
+            exit 0
+          fi
+          NAMES=$(r "docker ps --filter name=${DASHBOARD_UUID} --format '{{.Names}}'" 2>/dev/null)
+          if [ -z "$NAMES" ]; then
+            echo "dashboard_running=no" >> "$GITHUB_ENV"
+            res P1-no-host-port UNKNOWN "no running container for the staging dashboard (staging auto-stops): start it, then re-run. Configuration alone (Coolify ports_mappings) is not proof."
+            exit 0
+          fi
+          echo "dashboard_running=yes" >> "$GITHUB_ENV"
+          BAD=0; CHECKED=0
+          while IFS= read -r CN; do
+            echo "$CN" | grep -qE '^[A-Za-z0-9_.-]+$' || continue
+            CHECKED=$((CHECKED+1))
+            MODE=$(r "docker inspect ${CN} --format '{{.HostConfig.NetworkMode}}'" 2>/dev/null)
+            PB=$(r "docker inspect ${CN} --format '{{json .HostConfig.PortBindings}}'" 2>/dev/null)
+            NP=$(r "docker inspect ${CN} --format '{{json .NetworkSettings.Ports}}'" 2>/dev/null)
+            PUB1=$(echo "$PB" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null || echo "x")
+            PUB2=$(echo "$NP" | jq '[.[]? | select(. != null) | .[]?] | length' 2>/dev/null || echo "x")
+            echo "container $CHECKED: network_mode=$MODE configured_host_bindings=$PUB1 live_host_bindings=$PUB2"
+            if [ "$MODE" = "host" ] || [ "$PUB1" != "0" ] || [ "$PUB2" != "0" ]; then BAD=1; fi
+          done <<< "$NAMES"
+          if [ "$CHECKED" = 0 ]; then
+            res P1-no-host-port UNKNOWN "container names unreadable"
+          elif [ "$BAD" = 0 ]; then
+            res P1-no-host-port PASS "$CHECKED running container(s): network mode not host, 0 host port bindings (configured and live)"
+          else
+            res P1-no-host-port FAIL "a dashboard container uses host networking or publishes a host port (counts in the job log): TRUST_XFF must stay unset"
+          fi
+
+      - name: TRUST_XFF precondition 2 - DNS goes straight to the Coolify server, no CDN or proxy
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/lib.sh"
+          ip_re='^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+:[0-9a-fA-F:]+$'
+          resolve() { # <name> -> IPs (A+AAAA), one per line; follows CNAMEs
+            if command -v dig >/dev/null 2>&1; then
+              { dig +short A "$1"; dig +short AAAA "$1"; } 2>/dev/null | grep -E "$ip_re" | sort -u
+            else
+              getent ahosts "$1" 2>/dev/null | awk '{print $1}' | sort -u
+            fi
+          }
+          DASH_IPS=$(resolve "$DASHBOARD_HOST")
+          if [ -z "$DASH_IPS" ]; then
+            res P2-dns-direct UNKNOWN "the dashboard host did not resolve from the runner"
+            exit 0
+          fi
+          if echo "$VPS_HOST" | grep -qE "$ip_re"; then SRV_IPS="$VPS_HOST"; else SRV_IPS=$(resolve "$VPS_HOST"); fi
+          if [ -z "$SRV_IPS" ]; then
+            res P2-dns-direct UNKNOWN "could not resolve the Coolify server address (VPS_HOST) to compare against"
+            exit 0
+          fi
+          CNAMES=0
+          if command -v dig >/dev/null 2>&1; then
+            CNAMES=$(dig +short CNAME "$DASHBOARD_HOST" 2>/dev/null | grep -c . || true)
+          fi
+          # Every answer for the dashboard host must be an address of the server.
+          EXTRA=0
+          while IFS= read -r ip; do
+            echo "$SRV_IPS" | grep -qxF "$ip" || EXTRA=$((EXTRA+1))
+          done <<< "$DASH_IPS"
+
+          # Response headers that betray a CDN / proxy in front of Traefik.
+          curl -sI --max-time 20 "https://${DASHBOARD_HOST}/login" -o "$RUNNER_TEMP/hdr.txt" || true
+          CDN_HDRS=$(grep -iE '^(cf-ray|cf-cache-status|x-amz-cf-id|x-cache|x-served-by|x-fastly-request-id|x-vercel-id|x-sucuri-id|x-akamai[a-z-]*|x-azure-ref|server: *(cloudflare|akamaighost|cloudfront|sucuri|vercel))' "$RUNNER_TEMP/hdr.txt" 2>/dev/null | cut -d: -f1 | sort -u | tr '\n' ' ')
+          HAVE_HDRS=0; [ -s "$RUNNER_TEMP/hdr.txt" ] && HAVE_HDRS=1
+
+          echo "dashboard host answers: $(echo "$DASH_IPS" | grep -c .) address(es); CNAME records: $CNAMES; answers not belonging to the server: $EXTRA"
+          if [ "$EXTRA" != 0 ]; then
+            echo "Addresses (public DNS data, not the server's): $(echo "$DASH_IPS" | grep -vxF -f <(echo "$SRV_IPS") | tr '\n' ' ')"
+            res P2-dns-direct FAIL "DNS returns $EXTRA address(es) that are not the Coolify server: a CDN or proxy may be in front (addresses in the job log). TRUST_XFF must stay unset."
+          elif [ -n "$CDN_HDRS" ]; then
+            res P2-dns-direct FAIL "DNS matches the server but the response carries CDN/proxy header(s): ${CDN_HDRS}"
+          elif [ "$HAVE_HDRS" = 0 ]; then
+            res P2-dns-direct UNKNOWN "DNS matches the server, but no HTTP response headers could be fetched to rule out a proxy header"
+          else
+            res P2-dns-direct PASS "all DNS answers are the Coolify server's address; no CDN/proxy response header seen (CNAME records: $CNAMES)"
+          fi
+
+      - name: Step C - marker-request test with positive control (read-only)
+        if: ${{ inputs.run_marker_test }}
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "${SSH_OK:-no}" != "yes" ]; then
+            res C-markers UNKNOWN "no SSH access to the Coolify host"; exit 0
+          fi
+          if [ "${dashboard_running:-no}" != "yes" ]; then
+            res C-markers UNKNOWN "staging dashboard is not running: requests would hit no dashboard router, which proves nothing about its labels. Start it, then re-run."
+            exit 0
+          fi
+          LOGFILE=""; [ -s "$RUNNER_TEMP/accesslog_path.txt" ] && LOGFILE=$(cat "$RUNNER_TEMP/accesslog_path.txt")
+          BUF=0; [ -s "$RUNNER_TEMP/buffering.txt" ] && BUF=$(cat "$RUNNER_TEMP/buffering.txt")
+          ACCESS_RE='(GET|POST|HEAD|PUT|DELETE|OPTIONS) /|RequestMethod'
+
+          START=$(r "date -u +%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)
+          if ! echo "$START" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$'; then
+            res C-markers UNKNOWN "could not read the server clock"; exit 0
+          fi
+          M=$(date -u +%Y%m%d%H%M%S)
+
+          BEFORE_FILE=""
+          if [ -n "$LOGFILE" ]; then
+            BEFORE_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null)
+            echo "$BEFORE_FILE" | grep -qE '^[0-9]+$' || BEFORE_FILE=""
+          fi
+
+          code() { curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$@" || true; }
+          C1=$(code "https://${DASHBOARD_HOST}/?token_hash=REDACTCHECK${M}")
+          C2=$(code "https://${DASHBOARD_HOST}/auth/confirm?token_hash=REDACTCHECK${M}&type=invite")
+          C3=$(code -H "Referer: https://example.invalid/REFCHECK${M}" "https://${DASHBOARD_HOST}/login")
+          echo "marker request HTTP codes: ${C1} ${C2} ${C3}   (000 = no connection)"
+          if [ "$C1$C2$C3" = "000000000" ]; then
+            res C-markers UNKNOWN "the marker requests could not reach the dashboard host"; exit 0
+          fi
+
+          # Flush a buffered log: BUF plain requests (capped), then settle.
+          N=$((BUF > 200 ? 200 : BUF + 3))
+          i=0; while [ "$i" -lt "$N" ]; do code "https://${DASHBOARD_HOST}/login" >/dev/null; i=$((i+1)); done
+          sleep 6
+
+          CTRL_FILE=0; CTRL_OUT=0; HITS_FILE=0; HITS_OUT=0
+          if [ -n "$LOGFILE" ] && [ -n "$BEFORE_FILE" ]; then
+            AFTER_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -E '${ACCESS_RE}' ${LOGFILE} || true\"" 2>/dev/null)
+            echo "$AFTER_FILE" | grep -qE '^[0-9]+$' && CTRL_FILE=$((AFTER_FILE - BEFORE_FILE))
+            HITS_FILE=$(r "docker exec ${PROXY_CONTAINER} sh -c \"grep -c -e REDACTCHECK${M} -e REFCHECK${M} ${LOGFILE} || true\"" 2>/dev/null)
+            echo "$HITS_FILE" | grep -qE '^[0-9]+$' || HITS_FILE=0
+          fi
+          CTRL_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -E '${ACCESS_RE}' || true" 2>/dev/null)
+          echo "$CTRL_OUT" | grep -qE '^[0-9]+$' || CTRL_OUT=0
+          HITS_OUT=$(r "docker logs ${PROXY_CONTAINER} --since ${START} 2>&1 | grep -c -e REDACTCHECK${M} -e REFCHECK${M} || true" 2>/dev/null)
+          echo "$HITS_OUT" | grep -qE '^[0-9]+$' || HITS_OUT=0
+
+          echo "positive control: new access-log lines in file=${CTRL_FILE:-0} (file configured: $([ -n "$LOGFILE" ] && echo yes || echo no)), in container output=${CTRL_OUT}"
+          echo "marker matches: file=${HITS_FILE} container-output=${HITS_OUT}"
+          TOTAL=$((HITS_FILE + HITS_OUT))
+          if [ "${CTRL_FILE:-0}" -gt 0 ] || [ "$CTRL_OUT" -gt 0 ]; then
+            if [ "$TOTAL" = 0 ]; then
+              res C-markers PASS "control seen (file +${CTRL_FILE:-0}, output +${CTRL_OUT} access lines), 0 marker matches in both places"
+            else
+              res C-markers FAIL "${TOTAL} marker match(es) (file ${HITS_FILE}, output ${HITS_OUT}): the query string or Referer IS being logged. Step B is required."
+            fi
+          elif [ "$TOTAL" != 0 ]; then
+            res C-markers FAIL "${TOTAL} marker match(es) although no control lines counted: logged"
+          elif grep -qiE '^--accesslog=false$' "$RUNNER_TEMP/proxy_flags.txt" 2>/dev/null \
+               || ! grep -qiE '^--accesslog' "$RUNNER_TEMP/proxy_flags.txt" 2>/dev/null; then
+            res C-markers PASS "access logging is off by configuration and no access lines were observed; 0 marker matches (control not applicable). Re-run after any proxy or Traefik change."
+          else
+            res C-markers UNKNOWN "logging is configured on but no new access lines appeared (buffering or a different destination?): 0 matches proves nothing"
+          fi
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Dashboard access logs and TRUST_XFF preconditions (read-only)"
+            echo
+            echo "Staging dashboard host: \`${DASHBOARD_HOST}\` | app UUID \`${DASHBOARD_UUID}\` | $(date -u +%Y-%m-%dT%H:%MZ)"
+            echo
+            echo "| Item | Verdict | Detail |"
+            echo "|---|---|---|"
+            if [ -s "$RUNNER_TEMP/results.tsv" ]; then
+              awk -F'\t' '{printf "| %s | **%s** | %s |\n", $1, $2, $3}' "$RUNNER_TEMP/results.tsv"
+            else
+              echo "| (none) | **UNKNOWN** | no result was recorded |"
+            fi
+            echo
+            echo "RECORDED = a plain fact for the go-live evidence (runbook section 2 Step A), not a pass/fail."
+            echo "Not verified here: Step B (any change), the prod dashboard host, a static traefik.yml, a proxy sitting upstream of the server's own IP, and DNS as seen from outside GitHub's network."
+            echo "**TRUST_XFF=rightmost needs both P1 and P2 = PASS. Anything else: leave DASHBOARD_TRUST_XFF unset.**"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/results.tsv" 2>/dev/null || true
+          if awk -F'\t' '$2=="FAIL"{f=1} END{exit !f}' "$RUNNER_TEMP/results.tsv" 2>/dev/null; then
+            echo "At least one item is FAIL."
+            exit 1
+          fi
+
+      - name: Remove the SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519
