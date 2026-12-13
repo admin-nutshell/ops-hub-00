@@ -58,7 +58,7 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 
 **Decided 2026-12-13 (ADR-0013 §6):**
 4. **Connect a repo requires personal sign-in.** Yes, as recommended. The screen refuses to run without a signed-in user.
-5. **Split the GitHub App into a reader and a writer.** Yes. Done as its own PR (ADR-0013 PR 1b). It is mandatory before any repo other than TTS is raised above "watch only"; connecting another repo as watch only does not wait for it.
+5. **Split the GitHub App into a reader and a writer.** Yes. Done as its own PR (ADR-0013 PR 1b). It is mandatory before any repo other than TTS is connected at all, even as "watch only" (founder decision 2026-12-13). This includes the throwaway test repo for the staging test.
 
 **Still open (recommendations stand until the founder says otherwise):**
 - Sign-in goes live before the other new write screens (autonomy dial). Settled for repo connect on 2026-12-13 (decision 4 above).
