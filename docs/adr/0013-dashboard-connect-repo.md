@@ -1,12 +1,12 @@
 # ADR-0013 — Dashboard: Connect a repo
 
-- **Status:** Proposed.
+- **Status:** Proposed, open questions resolved, awaiting build start.
   - Security Lead (Fable) review: **approve with conditions** (2026-12-12). Conditions R1–R8 and the extra threat-model rows are applied below, marked "(R1)"… "(R8)". No build PR starts before they are in.
-  - Still needs the founder's answers to the two questions in §6.
-- **Date:** 2026-12-12
+  - The founder answered both §6 questions on 2026-12-13: both **yes, as recommended**. See §6 "Resolved questions". This ADR defines no separate rule for moving to Accepted, so the founder's answers alone do not change the status to Accepted.
+- **Date:** 2026-12-12 (founder decisions recorded 2026-12-13)
 - **Author:** Tech Lead
 - **Deciders:**
-  - Founder: §6 questions; the founder decisions of 2026-12-06 recorded in §0.
+  - Founder: §6 questions (answered 2026-12-13); the founder decisions of 2026-12-06 recorded in §0.
   - Security Lead: token scoping, RLS, the write route, the autonomy gate.
   - Production Manager: env flags, enabling on staging.
   - QA Manager: staging end-to-end test.
@@ -32,12 +32,12 @@
 **Why it isn't built yet:** this is a screen that changes data, and four things have to be in place first.
 1. **Sign-in must be live** (ADR-0011). The screen will refuse to run without it.
 2. **The safety gate (the "autonomy dial") must actually be checked by the code.** Today nothing reads it. A new repo would be protected only by a list of product ids kept in settings, and that is not good enough once more repos can be added.
-3. **The keys ops-hub uses must become read-only for watch-only repos.** Since July the GitHub App can also write code, and GitHub applies that to every repo the App is installed on. The App's master key also sits in two places (the ops-hub server and GitHub's build system). That is why we recommend splitting it into a read-only App and a separate writing App before a real second repo is added (§6 Q2).
+3. **The keys ops-hub uses must become read-only for watch-only repos.** Since July the GitHub App can also write code, and GitHub applies that to every repo the App is installed on. The App's master key also sits in two places (the ops-hub server and GitHub's build system). That is why it will be split into a read-only App and a separate writing App before a real second repo is added (§6 Q2, decided 2026-12-13; PR 1b in §5).
 4. **The dashboard must learn to list more than one product.**
 
-**The plan:** 7 small PRs, each reviewed by the Security Lead. Most of them are safety work that is worth doing anyway. The screen is switched on for staging only after sign-in is enforced there.
+**The plan:** 7 small PRs, plus PR 1b (the reader/writer App split) and PR 6b, each reviewed by the Security Lead. Most of them are safety work that is worth doing anyway. The screen is switched on for staging only after sign-in is enforced there.
 
-**What we need from you:** two answers (§6). The recommendation stands until you say otherwise.
+**What we needed from you:** two answers (§6). You gave both on 2026-12-13: the screen requires personal sign-in, and the GitHub App is split into a reader and a writer before a second real repo is ticked for fixes.
 
 ---
 
@@ -106,11 +106,11 @@ There are **five** mint sites:
 **Founder decisions of 2026-12-06 (first durable record).** These were taken in conversation and recorded only in agent memory until now.
 1. **Scope:** repos in the founder's own `admin-nutshell` account only. Other accounts are a later phase.
 2. **Starting level:** new connections start read-only (watch-only).
-3. **Accepted:** every connected repo gets all of the App's permissions. This is GitHub's model, as described above.
-4. **Accepted:** the shared basic-auth password is OK for now. Per-person sign-in was not required first.
+3. **Accepted:** every connected repo gets all of the App's permissions. This is GitHub's model, as described above. *(Narrowed on 2026-12-13 by §6 Q2: the App is split into a reader and a writer, PR 1b.)*
+4. **Accepted:** the shared basic-auth password is OK for now. Per-person sign-in was not required first. *(Overridden for the Connect a repo screen only on 2026-12-13 by §6 Q1.)*
 5. **Review:** an independent Security Lead (Fable) audits all of this security work, with no model substitution.
 
-Decision 4 predates the redesign doc's recommendation that sign-in go live before any new write screen. That recommendation is not yet formally decided. §6 Q1 asks the founder to settle it.
+Decision 4 predates the redesign doc's recommendation that sign-in go live before any new write screen. For this screen, the founder settled it on 2026-12-13 (§6 Q1: sign-in required).
 
 **Previous security findings this ADR must not repeat.** Values taken from GitHub or the database were placed into GitHub API URLs without validation, which allowed dot-segment traversal to another `api.github.com` endpoint while carrying the token.
 - `draft-pr.ts` `assertPathSafe`: PR #568.
@@ -335,7 +335,7 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
 
 The connect and refresh routes require `requireMember()` to return an actual **member**. Under `DASHBOARD_AUTH=off`, today's rollback mode where there is no user, they answer **403 "sign-in required"**, even if the flag is on.
 
-They must **not** reuse today's `assertMember()` in `web/lib/writeQueries.ts` (lines 95–108). That helper lets `kind: "off"` through, so that the existing settings writes keep working under `off`. The new routes use a stricter helper, `requireSignedInMember()`, that accepts only `kind: "member"` and returns its `userId`. `requireMember()` already returns a distinct `kind: "off"`, so the new helper needs no change to the auth core. A unit test pins that `off`, `unauthenticated`, `forbidden` and `unavailable` are all refused. The audit actor is the signed-in user, which is ADR-0011 PR 6's change. This choice is technical: under the shared password, the audit log can only say "dashboard", and the product registry has no person to attribute the action to. §6 Q1 asks the founder to confirm it, because it reverses the 2026-12-06 decision 4 *for this screen only*.
+They must **not** reuse today's `assertMember()` in `web/lib/writeQueries.ts` (lines 95–108). That helper lets `kind: "off"` through, so that the existing settings writes keep working under `off`. The new routes use a stricter helper, `requireSignedInMember()`, that accepts only `kind: "member"` and returns its `userId`. `requireMember()` already returns a distinct `kind: "off"`, so the new helper needs no change to the auth core. A unit test pins that `off`, `unauthenticated`, `forbidden` and `unavailable` are all refused. The audit actor is the signed-in user, which is ADR-0011 PR 6's change. This choice is technical: under the shared password, the audit log can only say "dashboard", and the product registry has no person to attribute the action to. Because it reverses the 2026-12-06 decision 4 *for this screen only*, §6 Q1 asked the founder to confirm it; the founder confirmed it on 2026-12-13.
 
 ### 3.2 Scope is server-pinned
 
@@ -406,7 +406,7 @@ GitHub cannot do this per repo, so the code does. This is decided here; it is te
     - It does not block the two-step route: set the pilot's row to `suspended` (allowed) and insert a new `active` row for the same product pointing at another installed repo (allowed by the insert policy).
     - `draft-pr` would then mint a write token for that repo.
   - The write-capable App key also sits in two places: the backend and Actions (R1).
-  - **Only the reader/writer App split (§6 Q2) closes these physically.** With the split, the write App is installed only on repos the founder deliberately raises, so a repointed row or a stolen reader key cannot reach any other repo.
+  - **Only the reader/writer App split (§6 Q2, decided 2026-12-13; PR 1b in §5) closes these physically.** With the split, the write App is installed only on repos the founder deliberately raises, so a repointed row or a stolen reader key cannot reach any other repo.
   - **After a Q2 split:** the Actions secret holds the **reader** App key only, since the sandbox only clones. The **writer** key lives only in the backend's Coolify env, where `draft-pr` runs.
 
 ### 3.6 The minimum autonomy gate (must ship before connect)
@@ -502,8 +502,9 @@ Every PR needs an independent **Security Lead (Fable)** review. `web/` changes d
 
 | # | PR | Required review | Gated on |
 |---|---|---|---|
-| 0 | This ADR | Security Lead; founder answers §6 | — |
+| 0 | This ADR | Security Lead; founder answers §6 (given 2026-12-13) | — |
 | 1 | **Token down-scoping + shared validator**: the `mintInstallationToken` signature change, per-path permissions (§3.5), `src/github/repoNames.ts`, and all **five** mint sites migrated, including `permission-contents: read` and an owner check in `s3-fix-sandbox.yml` (R1). No product behaviour change. **Before merge (R6b):** a one-off read-only staging probe mints a token with each exact permission set (inspect, detect, fix-author, draft-pr, listing) and records success or failure; any set that fails is corrected first. **After deploy:** a QA pass of the full path (inspect, detect, fix-author, draft-pr) on the pilot. Repo-id pinning (R8) needs `github_repo_id`, so it moves to PR 4, after PR 3. | Security Lead, QA | — |
+| 1b | **Reader/writer GitHub App split** (§6 Q2, founder decision 2026-12-13; closes the residuals in §3.5 and §3.9). **Founder step on GitHub (about 20 minutes):** turn `ops-hub-connector` back into a **read-only** App, the **reader**; create `ops-hub-writer`, the **writer**, and install it **only** on repos the founder deliberately allows ops-hub to propose fixes for (initially the TTS pilot, the one product at `propose`). **The PR:** the read paths (`repo-inspect`, `detect-vulnerabilities`, `fix-author`, the listing token and refresh/connect) mint from the reader; only `draft-pr` mints from the writer, and only after the autonomy gate (§3.6) passes. Per-token permission scoping from PR 1 (`repositoryIds` + exact `permissions`) applies to tokens from **both** Apps. The GitHub Actions secret used by `s3-fix-sandbox.yml` holds the **reader** key only; the **writer** key lives only in the backend's Coolify env. **When:** before the founder ticks the first **real** second repo into ops-hub's GitHub access, and mandatory before any repo other than TTS is raised above "watch only". The throwaway test repo used in PR 7 does not need to wait. | Security Lead (own review gate for this PR), Production Manager (Actions secret and Coolify env change) | PR 1 |
 | 2 | **Minimum autonomy gate** (§3.6), plus the founder-run SQL that sets the TTS pilot to `propose`. That SQL is **applied AND VERIFIED BEFORE MERGE** (R6a), because `main-deploy.yml` auto-deploys staging on every push to `main`. Running the SQL early is harmless, since nothing reads the column until this PR deploys. | Security Lead, QA, Production Manager (deploy order) | PR 1 |
 | 3 | **Migration pair** (§2.5), including the `autonomy_policies` write revoke and policy drops, the `repo_connections` column-level UPDATE (R2), the explicit revokes (R7), the pilot backfill, the `has_*_privilege` post-apply checks and the Appendix (g) re-check. The founder applies it. | Security Lead | — (can run alongside PR 1/2) |
 | 4 | **Product registry reads and repo-id pinning**: Products home, switcher and write routes read `project_products`; `fix-reconcile` and `draft-pr` read it instead of env lists. The env fallback applies only on a *successful empty* read, never on an error (R6d). Every agent mints with `repositoryIds: [github_repo_id]` and checks the returned repo id (R8). | Security Lead, QA | PR 2 **and** PR 3. This order matters: product lists must not widen before the gate exists. |
@@ -523,9 +524,22 @@ PRs 1–3 are worth shipping even if the screen were never built. They close a r
 - **Noted, accepted:** a unique-violation message can reveal that a repo or slug is already used in the *other* environment. It is a minor existence oracle about our own data; the user-facing message stays generic.
 - **Noted, accepted:** the throttle resets on restart (§3.8).
 
-## 6. Open questions for the founder (business and scope only)
+## 6. Questions for the founder (business and scope only)
 
-**Q1 — Sign-in first for this screen?**
+### Resolved questions (founder decisions, 2026-12-13)
+
+Both questions below were answered by the founder in chat on 2026-12-13. There are no open founder questions left in this ADR.
+
+- **Q1 — "Connect a repo" requires personal sign-in: YES, as recommended.**
+  - The founder first answered "No". After the implication was explained (that "No" would let the shared basic-auth password alone add a repo, with no person named in the audit log), the founder confirmed "as recommended".
+  - Effect: the screen uses `requireSignedInMember()` (§3.1) and refuses under `DASHBOARD_AUTH=off`. PR 7 stays gated on staging `DASHBOARD_AUTH=enforce`. This overrides the 2026-12-06 decision 4 (shared password OK) **for this screen only**.
+- **Q2 — Split the GitHub App into a reader and a writer: YES, do it.**
+  - Sequencing as recommended: the split lands **before the founder ticks the first real second repo** into ops-hub's GitHub access for fixes, and it is **mandatory before any repo other than TTS is raised above "watch only"**. A throwaway test repo used for PR 7 does not need to wait.
+  - Effect: the split is now an explicit rollout PR, **PR 1b** in §5, with its own Security Lead review. This narrows the 2026-12-06 decision 3 (every connected repo gets all of the App's permissions): only repos the founder installs the writer App on can receive a write-capable token.
+
+The original questions and recommendations are kept below for the record.
+
+**Q1 — Sign-in first for this screen?** *(Resolved 2026-12-13: yes.)*
 - On 2026-12-06 you accepted the shared password for now (decision 4).
 - For this screen we recommend **"Connect a repo" works only for someone who is signed in**. The Security Lead agrees and treats it as a security control we keep regardless.
 - Sign-in is nearly ready (ADR-0011 PR 5 is merged).
@@ -533,7 +547,7 @@ PRs 1–3 are worth shipping even if the screen were never built. They close a r
 - **Benefit:** every connection is tied to you by name, and the shared password alone can never add a repo.
 - **Recommendation: yes.**
 
-**Q2 — Also limit write access at GitHub itself?**
+**Q2 — Also limit write access at GitHub itself?** *(Resolved 2026-12-13: yes, do it; PR 1b in §5.)*
 - Today one GitHub App can write code to every repo you share with it. That was your 2026-12-06 decision 3.
 - PR 1 makes ops-hub's day-to-day keys read-only for watch-only repos. But the Security Lead found that this software protection can be **bypassed in two ways**:
   1. The App's master key is stored in **two** places: the ops-hub server and GitHub's own build system. A leak from either would allow writing to every shared repo.

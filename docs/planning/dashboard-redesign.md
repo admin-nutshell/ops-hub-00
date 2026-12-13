@@ -56,8 +56,12 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 2. **New visual style: yes.** Direction still to be chosen (see section 7).
 3. **Users: only the founder for now.** Role-based access is not needed yet; keep per-person sign-in (single user) and design roles later.
 
+**Decided 2026-12-13 (ADR-0013 §6):**
+4. **Connect a repo requires personal sign-in.** Yes, as recommended. The screen refuses to run without a signed-in user.
+5. **Split the GitHub App into a reader and a writer.** Yes. Done as its own PR (ADR-0013 PR 1b) before a second real repo is ticked for fixes.
+
 **Still open (recommendations stand until the founder says otherwise):**
-- Sign-in goes live before any new write screen (repo connect, autonomy dial).
+- Sign-in goes live before the other new write screens (autonomy dial). Settled for repo connect on 2026-12-13 (decision 4 above).
 - No provider API-key entry in the dashboard (link to LiteLLM instead).
 
 ## 7. Visual direction (to decide next)
