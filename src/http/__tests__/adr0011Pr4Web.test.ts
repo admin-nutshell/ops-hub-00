@@ -293,7 +293,7 @@ describe("DASHBOARD_AUTH=off changes nothing on non-auth paths", () => {
   it("TopBar renders today's exact markup unless a member is signed in", () => {
     const src = read(join(WEB, "components", "TopBar.tsx"));
     expect(src).toContain(
-      `) : (\n        <div className="text-right font-mono text-[11px] text-text-faint">\n          Read-only console · Sprint 6 (T-59)\n        </div>\n      )}`
+      `) : (\n        <div className="text-right font-mono text-[11px] text-text-faint">\n          Operations console\n        </div>\n      )}`
     );
     expect(src).toMatch(/gate\.kind === "member" \?/);
   });
