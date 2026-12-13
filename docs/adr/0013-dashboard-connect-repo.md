@@ -132,8 +132,8 @@ Entry point: a **Connect a repo** button on the Products home, shown only to a s
    - The screen never shows a token, key or password field.
 2. **Choose the product.**
    - **New product (default):** a name field, pre-filled from the repo name.
-   - **Existing product:** only products in this environment that have **no active repo** are offered. A product watches one repo in v1.
-3. **Choose the starting level.**
+   - **Existing product:** only products in this environment that have **no active repo** and are set to watch-only or paused are offered. A product watches one repo in v1. An existing product keeps its own level, which is shown here and not changed.
+3. **Choose the starting level** (new products only).
    - **Watch only (detect)** is the default. The help text reads: *"ops-hub reads the code and security alerts and can scan for problems. It cannot propose or make changes."*
    - **Paused (off)** means connected, with nothing running.
    - Nothing higher is offered. Raising a product to *propose* or above belongs to the Autonomy screen (redesign step 5), which gets its own ADR.
@@ -173,11 +173,14 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
 
 1. The client sends **only**:
    ```
-   { githubRepoId: <positive integer>,
-     product: { kind: "new", name: <string> } | { kind: "existing", productId: <uuid> },
-     startLevel: "detect" | "off" }
+   { submissionKey: <uuid>,
+     githubRepoId: <positive integer>,
+     product: { kind: "new", name: <string>, startLevel: "detect" | "off" }
+            | { kind: "existing", productId: <uuid> } }
    ```
    It never sends a repo name, URL, owner, installation id, branch or environment.
+   - `startLevel` applies **only to a new product**. An existing product keeps its own level, because the app has no update grant on `products` or `autonomy_policies` (§2.5). The screen shows that level and does not offer a choice.
+   - `submissionKey` is an idempotency key (see step 2). The wizard generates it in the browser when it shows the confirm step. It reuses the key for any resend of that one submission (a double-click, a network retry), and generates a fresh key whenever the founder presses **Connect** again after seeing a result.
 2. `POST /api/connect-repo` runs, in order:
    - A new, stricter helper, `requireSignedInMember()`, which must return a real member. `off` is refused, see §3.1.
    - The origin check.
@@ -186,8 +189,17 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
    - Input validation (§3.4).
    - `githubRepoId` must exist in this project's snapshot.
    - If `existing`, `productId` must be one of this environment's products, read server-side, and must have no active connection. That is checked per product, as in §2.2 step 4.
+   - If `existing`, the product's **effective level must be `off` or `detect` for every change type** (see step 3). Otherwise the route refuses, with: *"This product is set above watch-only. Lower it first."*
 
-   It then inserts a `repo_connect_requests` row with status `pending`, holding **all** the request's values: `github_repo_id`, the product choice, the name, `start_level`, `requested_by` and `created_at`. It dispatches `ops-hub/repo.connect.requested` with only `{request_id, project_id}`. **The event id is that row's id**, so a double-submit of one request is dropped by Inngest, but a retry after a rejection (for example after the founder ticks the repo on GitHub) is a new request and runs. A deterministic per-repo event id would silently drop that retry for 24 h. If the dispatch call fails, the route marks the row `rejected` (`dispatch_failed`) at once. The route writes an audit row, `repo.connect.requested`.
+   It then inserts a `repo_connect_requests` row with status `pending`, holding **all** the request's values: `submission_key`, `github_repo_id`, the product choice, the name, `start_level`, `requested_by` and `created_at`. It dispatches `ops-hub/repo.connect.requested` with only `{request_id, project_id}`.
+
+   **Idempotency of submissions.**
+   - `repo_connect_requests` has `unique (project_id, submission_key)`. The insert is `ON CONFLICT (project_id, submission_key) DO NOTHING`.
+   - When the key already exists, the route returns the existing row and does **not** dispatch again. So two POSTs of one submission make one row and one event.
+   - **The event id is the row's id.** A genuinely new submission after a rejection (for example after the founder ticks the repo on GitHub) has a new key, so it gets a new row and a new event, and it runs. A deterministic per-repo event id would silently drop that retry for 24 h.
+   - The key is validated as a UUID. A reused key can only ever return that member's own earlier row in this project.
+
+   If the dispatch call fails, the route marks the row `rejected` (`dispatch_failed`) at once. The route writes an audit row, `repo.connect.requested`.
 3. The backend function `repo-connect` uses concurrency 1, keyed on `project_id`.
    - **The event is an untrusted pointer (R3).** Anyone with `INNGEST_EVENT_KEY` can send this event with any payload, and the dashboard holds that key. So:
      - `event.data.project_id` must equal this backend's own project id, resolved with **no fallback** (unset means throw; never `freescout-poller.ts`'s placeholder default). A staging event can never act on prod.
@@ -197,17 +209,37 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
    - **Expiry.** A `pending` row older than 15 minutes is treated as expired. The dashboard shows it as failed, and a sweep in the refresh function marks it `rejected` (`expired`). So the screen cannot hang (R4).
    - **Fresh GitHub check.** It re-verifies the installation as in §2.2 step 2, mints a token down-scoped to `metadata: read` for **only** this `repository_ids: [id]`, and calls `GET /repositories/{id}`. The repo must be in the installation, owned by the allowed owner, and not archived or disabled.
    - **Canonical values.** `full_name` and `default_branch` come from **this GitHub response**, never from the client or the snapshot. They still pass `assertValidRepoFullName` and `assertValidRef` before storage (§3.4).
-   - **One transaction as `ops_hub_app`.** It sets `app.current_project` and, for a new product, a **server-generated** UUID as `app.current_product`. It then:
-     - inserts `products` (`autonomy_default = start_level`; the slug is derived server-side, see §3.4), or locks the existing product row;
-     - inserts `project_products (project_id, product_id)`, which is the environment's product registry (§2.4);
+   - **One transaction as `ops_hub_app`.** It first sets `app.current_project` and takes `pg_advisory_xact_lock` on a key derived from the project id. That lock serializes every connect in this environment: the cap check, the existing-product checks and the inserts below.
+
+     It then sets `app.current_product`:
+     - **New product:** a **server-generated** UUID.
+     - **Existing product:** the request row's `product_id`, after confirming it is in this project's `project_products` (read under the project scope).
+
+     Every products and `repo_connections` policy is `product_id = current_product_id()`, so without this step the existing product's row is invisible and the connection insert fails its `with check`.
+
+     **New product:**
+     - inserts `products` (`autonomy_default = start_level`; the slug is derived server-side, see §3.4);
+     - inserts `project_products (project_id, product_id)`, the environment's product registry (§2.4). This happens **only** for a new product, where the row cannot already exist.
+
+     **Existing product:**
+     - **does not insert into `project_products`.** The row already exists, and inserting it again would hit the primary key and roll back the whole connection.
+     - re-reads the product under its scope: the row must exist.
+     - **re-checks the effective level.** Both `products.autonomy_default` and **every** `autonomy_policies` row for the product must be `off` or `detect`. If any is higher (for example a suspended pilot that is still at `propose`), the result is a rejection, `level_above_detect`. A repo is never connected to a product whose effective level is above detect, so the "watch only" promise holds.
+     - re-checks that the product has no active connection.
+     - There is **no `SELECT … FOR UPDATE` on `products`**: that needs UPDATE privilege, which `ops_hub_app` no longer has after §2.5. The advisory lock plus the partial unique index "one active repo per product" do that job.
+
+     **Both paths:**
      - inserts `repo_connections` (`github_installation_id`, `github_repo_id`, `repo_full_name`, `default_branch`, `status = 'active'`);
      - inserts `audit_log` (`repo.connect`, `project_id` set, actor = the row's `requested_by`, payload `{request_id, product_id, github_repo_id, repo_full_name, installation_id, start_level}`);
      - **updates the request row to `connected` with `product_id`, in the same transaction**, using `WHERE id = $1 AND status = 'pending'`, and **checks `rowCount = 1`** (R4, the PR #563 lesson). If the count is 0, another run already finished this request, and the transaction rolls back.
 
-     Either all of these commit or none do. An Inngest retry after the commit therefore finds the row already `connected` and stops. It never reaches the unique index, so it cannot report a false `already_connected`.
+     Either all of these commit or none do. The outcome is written in the same transaction as the connection.
+     - A crash **after** the commit leaves the row `connected`, never `pending`. An Inngest retry finds it `connected` and stops; it never reaches the unique index, so it cannot report a false `already_connected`.
+     - A crash **before** the commit leaves nothing connected, and the retry runs cleanly.
    - **Outcome.** A rejection sets the row to `rejected` + reason code, also gated on `status = 'pending'`, and writes an audit row, `repo.connect.rejected`. The dashboard polls the row.
-4. **Idempotency, at four layers:**
-   - the per-request Inngest event id (a double-submit of one request runs once);
+4. **Idempotency, at five layers:**
+   - the submission key: two POSTs of one submission make one request row and one event;
+   - the per-request Inngest event id (a re-sent event for one request runs once);
    - the request row's `pending` → `connected` transition inside the connect transaction (a retry of one request is a no-op);
    - concurrency 1 per project;
    - the database. A **unique partial index on `repo_connections (github_repo_id) WHERE status = 'active'`** means one active connection per repo across the whole database. A **unique partial index on `repo_connections (product_id) WHERE status = 'active'`** means one active repo per product, which makes the agents' single-row assumption true.
@@ -223,7 +255,30 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
 - **Keys (R5):**
   - `project_id` references `projects(id)` and `product_id` references `products(id)`.
   - **`unique (product_id)`**: a product belongs to exactly one environment in v1. Once the pilot is backfilled to staging, prod cannot register the pilot, and neither environment can register a product the other already owns.
-- **RLS:** select and insert to `ops_hub_app`, `with check (project_id = current_project_id())`. No update. No delete, revoked as well as having no policy, the same pattern as `repo_connections`.
+- **RLS:** select and insert to `ops_hub_app`. No update. No delete, revoked as well as having no policy, the same pattern as `repo_connections`.
+- **The insert policy also enforces ownership in the database.** What `unique (product_id)` and the foreign keys prove on their own:
+  - the FK proves only that the product **exists**, not who owns it;
+  - `unique (product_id)` stops a product being registered **twice**.
+
+  Neither stops buggy code in one environment from registering a product UUID that has *no* registry row yet, for example one created later by `service_role` SQL.
+
+  So the insert policy is:
+
+  ```sql
+  create policy project_products_insert on project_products
+    for insert to ops_hub_app
+    with check (
+      project_id = current_project_id()
+      and product_id = current_product_id()
+      and exists (select 1 from products p
+                  where p.id = product_id and p.created_at = now())
+    );
+  ```
+
+  - `now()` is the **transaction start time**. `products.created_at` defaults to `now()`, and `ops_hub_app`'s column-level insert grant (§2.5) does **not** include `created_at`, so the app cannot set it.
+  - Together this means a registry row can only be inserted **in the same transaction that created the product**. The app can register only a product it just made, never an existing product of either environment.
+  - The `exists` subquery runs under `products_select`'s RLS, which the same `current_product_id()` already satisfies.
+  - **Residual, stated honestly:** someone with SQL as `ops_hub_app` can still create a *new* product and register it to either project, because project scope is self-set (see "What this table is" below). They cannot claim an existing product. Products created by `service_role` (the pilot backfill, break-glass SQL) are registered by that same reviewed SQL.
 - **Backfill:** one row linking the pilot product to the **staging** project. Today only staging runs the product pipeline.
 - **Dashboard reads:** the Products home, the switcher, and the write routes' product check read `project_products` under the server-pinned project GUC. This replaces `DASHBOARD_VISIBLE_PRODUCT_IDS` and `DASHBOARD_PRODUCT_ID`.
 - **Backend crons:** `fix-reconcile` and `draft-pr` read the same table, using the backend's own project id (no fallback), instead of `RECONCILE_PRODUCT_IDS` and `DRAFT_PR_PRODUCT_IDS`. This lands only **after** the autonomy gate (§3.6), see §5.
@@ -265,7 +320,7 @@ The dashboard keeps holding **no GitHub credential**. Both the repo list and the
   - Each starts with `revoke all … from ops_hub_app, anon, authenticated`, then grants exactly:
     - `project_products`: select, insert.
     - `github_installation_repos`: select, insert, update, delete (the snapshot is pruned).
-    - `repo_connect_requests`: select, insert, and `update (status, reason, product_id, updated_at)`.
+    - `repo_connect_requests`: select, insert, and `update (status, reason, product_id, updated_at)`. It has `unique (project_id, submission_key)` (§2.3).
 - **Post-apply checks**, using `has_table_privilege` and `has_column_privilege` as `ops_hub_app`. They must show:
   - no table-level INSERT/UPDATE/DELETE on `products`, and column INSERT on exactly the four columns;
   - no INSERT/UPDATE on `autonomy_policies`, and its two write policies are gone;
@@ -365,10 +420,18 @@ GitHub cannot do this per repo, so the code does. This is decided here; it is te
 
 | Path | Required level |
 |---|---|
-| `repo-inspect`, `detect-vulnerabilities`, the repo refresh | ≥ `detect` |
+| `repo-inspect`, `detect-vulnerabilities` | ≥ `detect` |
+| the repo-list refresh (§2.2) | **no autonomy gate** (see below) |
+| `repo-connect` | not an autonomy-gated action. It only creates products at `off`/`detect`, and refuses existing products above detect (§2.3). |
 | `fix-author` (authoring and sandbox dispatch) | ≥ `propose` |
 | `fix-reconcile` | **not gated by level** (R6c, see below) |
 | `draft-pr` | ≥ `propose` |
+
+**Why the repo-list refresh is not gated.**
+- The refresh event carries only a project id; there is no product, so there is no product level to check.
+- It reads repo metadata only, with a `metadata: read` token, and writes only the project's snapshot table.
+- Its controls are the signed-in member check, the `CONNECT_REPO_ENABLED` flag, the throttle, concurrency 1 and the debounce.
+- A future global kill switch (S4 / redesign step 5) will stop it along with everything else.
 
 **Why `fix-reconcile` is not gated (R6c).**
 - If reconcile were gated at `propose`, lowering a product would strand its in-flight attempts at `running`. Fix-author's in-flight guard would then block that finding forever.
@@ -517,6 +580,10 @@ Decided here by the Tech Lead, and not founder questions:
 | A slow sign-in rollout delays the screen | Medium | Low | PRs 1–6 merge behind the flag meanwhile; manual SQL (Option A) stays available |
 | App code writes an `autonomy_policies` row above detect, overriding the capped `autonomy_default` | Low (after PR 3) | High | PR 3 revokes INSERT/UPDATE from `ops_hub_app` (§2.5); the Appendix-style post-apply check asserts the grant is gone |
 | A connect is retried after a rejection and silently dropped | Low (per-request event id) | Low | §2.3: event id = request row id, not a per-repo id |
+| A repo is connected to an existing product that is already at `propose` or above, so a "watch only" repo becomes eligible for draft PRs | Low (after this ADR) | High | The route and the backend both refuse an existing product whose default or any per-change-type level is above detect (`level_above_detect`, §2.3) |
+| The existing-product path fails, or rolls back, on RLS scope or a duplicate registry row | Medium if built naively | Low | Set `app.current_product` to the validated existing id; insert the registry row for new products only; no `FOR UPDATE` (no UPDATE grant), use the advisory lock (§2.3) |
+| A double-POST creates two requests, and the second reports a false `already_connected` | Low | Low | `submission_key` with `unique (project_id, submission_key)` and `ON CONFLICT DO NOTHING` (§2.3) |
+| App code registers another environment's product | Low | Medium | The `project_products` insert policy only allows registering a product created in the same transaction (`created_at = now()`, §2.4); the residual is documented |
 
 ## What we did not do, and why
 
