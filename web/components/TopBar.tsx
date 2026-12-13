@@ -46,17 +46,23 @@ export async function TopBar() {
           </div>
         </div>
       </div>
-      <div className="flex items-center gap-4 text-right font-mono text-[11px] text-text-faint">
-        <ThemeToggle />
-        <span>Read-only console · Sprint 6 (T-59)</span>
-        {gate.kind === "member" ? (
+      {/* Theme toggle sits OUTSIDE the ADR-0011 member/non-member ternary below,
+          which a guard test pins byte-for-byte (DASHBOARD_AUTH=off markup). */}
+      <ThemeToggle />
+      {gate.kind === "member" ? (
+        <div className="flex items-center gap-4 text-right font-mono text-[11px] text-text-faint">
+          <span>Read-only console · Sprint 6 (T-59)</span>
           <form action={signOut}>
             <button type="submit" className="underline hover:text-text">
               Sign out
             </button>
           </form>
-        ) : null}
-      </div>
+        </div>
+      ) : (
+        <div className="text-right font-mono text-[11px] text-text-faint">
+          Read-only console · Sprint 6 (T-59)
+        </div>
+      )}
     </div>
   );
 }

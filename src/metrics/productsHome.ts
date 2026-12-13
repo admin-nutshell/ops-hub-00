@@ -250,7 +250,7 @@ async function scoped<T>(
     await client.query("COMMIT");
     return { available: true, value };
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     if (isUndefinedTable(err)) return { available: false };
     throw err;
   }

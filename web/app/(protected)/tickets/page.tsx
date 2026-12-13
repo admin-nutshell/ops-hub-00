@@ -16,26 +16,17 @@ import { SystemHealthPanel } from "@/components/SystemHealthPanel";
 import { PlatformIncidentsPanel } from "@/components/PlatformIncidentsPanel";
 import { CardSkeleton, PanelSkeleton } from "@/components/Skeleton";
 
-// Force dynamic rendering — same reasoning as settings/page.tsx's identical
-// directive (read it there for the full incident writeup): RepoInspectPanel
-// reads via `pg` directly (no `fetch()` call), and its client-side polling
-// (RepoInspectTrigger's router.refresh()) is only useful if every refresh
-// actually re-runs the query instead of re-serving a build-time snapshot.
-// Before this page relied entirely on TopBar's `no-store` fetch to force
-// dynamic rendering as a side effect — an incidental guarantee this panel
-// must not inherit silently, per the exact lesson that incident documents.
+// Force dynamic rendering: this page's reads go through `pg` directly (no `fetch()`),
+// so state it explicitly rather than rely on TopBar's `no-store` fetch as an
+// incidental signal (same reasoning as settings/page.tsx's directive).
 export const dynamic = "force-dynamic";
 
 // "Tickets (legacy)" — the original ops dashboard (T-59, Sprint 6), moved here
 // from "/" when Products became the home screen (dashboard redesign step 1).
-// Behaviour is unchanged except that the S1/S2 repo + findings panels now live
-// on /findings. Read-only MVP (T-59, Sprint 6). Every widget below is its own async Server
-// Component wrapped in <Suspense> so slow/failing queries never block or
-// blank the rest of the page — each streams and fails independently. Sprint 7
-// (T-75) adds a Settings screen alongside this one (see NavTabs) — this page
-// itself stays read-only; nothing here writes except RepoInspectPanel's (S1)
-// and VulnFindingsPanel's (S2) trigger buttons — both only send an Inngest
-// event, never touch this page's own DB reads.
+// Behaviour is unchanged except that the repo + findings panels (and their
+// trigger buttons) now live on /findings. Every widget below is its own async
+// Server Component wrapped in <Suspense> so slow/failing queries never block or
+// blank the rest of the page. This page is read-only; nothing here writes.
 export default async function DashboardPage() {
   // ADR-0011 §1: page-level membership gate (no-op under DASHBOARD_AUTH=off).
   const blocked = await gatePage();
