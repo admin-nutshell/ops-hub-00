@@ -32,6 +32,10 @@ export const AUTH_AUDIT_ACTIONS = [
   "auth.set_password_refused",
   "auth.invite_password_set",
   "auth.password_reset_completed",
+  // PR 5: profile page and /forgot-password.
+  "auth.password_change",
+  "auth.password_change_refused",
+  "auth.password_reset_requested",
 ] as const;
 
 export type AuthAuditAction = (typeof AUTH_AUDIT_ACTIONS)[number];

@@ -43,7 +43,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [200],
       "/auth/confirm?token_hash=x": [404],
       "/auth/set-password": [404],
+      "/forgot-password": [404],
+      "/profile": [200],
       "POST /api/settings/sla": [400],
+      "POST /api/profile/display-name": [403],
     },
   },
   "off + staging-like config": {
@@ -61,7 +64,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [303, "/login", "no-referrer"],
       "/auth/confirm?token_hash=x": [200, undefined, "strict-origin"],
       "/auth/set-password": [200, undefined, "same-origin"],
+      "/forgot-password": [200, undefined, "same-origin"],
+      "/profile": [200],
       "POST /api/settings/sla": [400],
+      "POST /api/profile/display-name": [403],
     },
   },
   "unset flag (= enforce), no config": {
@@ -73,7 +79,10 @@ const MODES = {
       "/?token_hash=x&type=recovery": [503],
       "/auth/confirm?token_hash=x": [503],
       "/auth/set-password": [503],
+      "/forgot-password": [503],
+      "/profile": [503],
       "POST /api/settings/sla": [503],
+      "POST /api/profile/display-name": [503],
     },
   },
   "enforce, full config": {
@@ -99,7 +108,12 @@ const MODES = {
         [200, undefined, "strict-origin"],
       // No session, no marker: the N9 gate refuses, the page still renders.
       "/auth/set-password": [200, undefined, "same-origin"],
+      // PR 5: the request page is public (and reveals nothing); the profile
+      // and its write route are behind the session check.
+      "/forgot-password": [200, undefined, "same-origin"],
+      "/profile": [303, "/login?next=%2Fprofile", "no-referrer"],
       "POST /api/settings/sla": [401],
+      "POST /api/profile/display-name": [401],
     },
   },
 };
@@ -163,7 +177,18 @@ for (const [label, mode] of Object.entries(MODES)) {
     }
     for (const [req, [wantStatus, wantLoc, wantReferrer]] of Object.entries(mode.expect)) {
       const [method, path] = req.startsWith("POST ") ? ["POST", req.slice(5)] : ["GET", req];
-      const res = await fetch(`${BASE}${path}`, { method, redirect: "manual" });
+      // The profile write gets valid JSON and a same-host Origin, so under `off`
+      // it reaches its own "needs a signed-in member" 403 (not a 400 on an empty body).
+      const init =
+        path === "/api/profile/display-name"
+          ? {
+              method,
+              redirect: "manual",
+              headers: { "content-type": "application/json", origin: BASE },
+              body: JSON.stringify({ display_name: "Smoke" }),
+            }
+          : { method, redirect: "manual" };
+      const res = await fetch(`${BASE}${path}`, init);
       const loc = res.headers.get("location");
       const locPath = loc ? new URL(loc, BASE).pathname + new URL(loc, BASE).search : null;
       const cookies = res.headers.getSetCookie?.() ?? [];

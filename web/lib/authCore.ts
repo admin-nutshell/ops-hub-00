@@ -1,6 +1,6 @@
 import "server-only";
 import { createServerClient } from "@supabase/ssr";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { Pool } from "pg";
 // Proxy-safe core (no next/headers, no React): used by web/proxy.ts and by
 // web/lib/auth.ts. Same cross-package convention as queries.ts: every
@@ -19,6 +19,7 @@ import {
 import { ConsumedSessions, markerCookieNameFor } from "../../src/http/dashboardEmailLink";
 import { AuthThrottle } from "../../src/http/authThrottle";
 import { revokeErrorFrom, revokeSessionStrict } from "../../src/http/dashboardRevoke";
+import { verifyFailureKind, type VerifyCurrentResult } from "../../src/http/dashboardProfileFlow";
 import {
   buildAuthAuditRow,
   writeAuthAudit,
@@ -239,4 +240,140 @@ export async function revokeSession(
     },
     clearLocal: () => clearAuthCookies(cfg, jar),
   });
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0011 PR 5 — profile page and /forgot-password helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * A Supabase client with NO cookie storage: nothing it does can touch the
+ * browser's session. Used for (1) the change-password re-check, which must not
+ * replace the live session (a normal sign-in would rewrite the auth cookies and
+ * restart the 7-day clock), and (2) `/forgot-password`, which has no session at
+ * all. Plain supabase-js, not @supabase/ssr: the default (implicit) flow keeps
+ * the recovery token a plain hash that /auth/confirm's verifyOtp accepts, and
+ * there is no code-verifier cookie to write. Same 10 s timeout as every other
+ * Supabase call.
+ */
+export function createDetachedAuthClient(cfg: AuthConfig): SupabaseClient {
+  if (!cfg.supabaseUrl || !cfg.publishableKey) throw new Error("dashboard auth is not configured");
+  return createClient(cfg.supabaseUrl, cfg.publishableKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      debug: false,
+    },
+    global: { fetch: fetchWithTimeout },
+  });
+}
+
+export type AccountDetails = {
+  userId: string;
+  email: string | null;
+  /** From getUser(): Supabase's own record of the last sign-in. */
+  lastSignInAt: string | null;
+};
+
+/**
+ * Email and last sign-in for the Profile page. Like validateSession, identity
+ * comes only from `getUser(accessToken)`, a server round-trip. Any error → null.
+ */
+export async function readAccountDetails(supabase: SupabaseClient): Promise<AccountDetails | null> {
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData.session?.access_token;
+    if (!token) return null;
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data.user) return null;
+    return {
+      userId: data.user.id,
+      email: data.user.email ?? null,
+      lastSignInAt: data.user.last_sign_in_at ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * "Sign out everywhere": `POST /logout?scope=global` with the user's access
+ * token, two attempts, true ONLY for a clean answer. For the global scope,
+ * `session_not_found` describes THIS session, not the others, so (like
+ * revokeOtherSessions) it is not accepted as confirmation. The local cookies
+ * are NOT cleared here: the caller clears them only after a confirmed revoke,
+ * so a failure can be shown and retried.
+ */
+export async function revokeAllSessions(supabase: SupabaseClient): Promise<boolean> {
+  return revokeSessionStrict(
+    {
+      getAccessToken: async () => {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.access_token ?? null;
+      },
+      revoke: async (token) => {
+        const { error } = await supabase.auth.admin.signOut(token, "global");
+        return { error: error ? { status: error.status, code: "global_failed" } : null };
+      },
+      clearLocal: () => undefined,
+    },
+    2
+  );
+}
+
+/**
+ * Change-password re-check: verify the CURRENT password on a detached client,
+ * then revoke the throwaway session that check created (strictly, two
+ * attempts). The email is the validated session's own, never the request's.
+ * Nothing here reads or writes the browser's cookies.
+ */
+export async function verifyCurrentPassword(
+  cfg: AuthConfig,
+  email: string,
+  password: string
+): Promise<VerifyCurrentResult> {
+  let detached: SupabaseClient;
+  try {
+    detached = createDetachedAuthClient(cfg);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  let token: string | null = null;
+  let userId: string | null = null;
+  try {
+    const { data, error } = await detached.auth.signInWithPassword({ email, password });
+    if (error) return { kind: verifyFailureKind(error) };
+    token = data.session?.access_token ?? null;
+    userId = data.user?.id ?? null;
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (!userId) return { kind: "unavailable" };
+  const tempRevoked = await revokeSessionStrict(
+    {
+      getAccessToken: async () => token,
+      revoke: async (t) => {
+        const { error } = await detached.auth.admin.signOut(t, "local");
+        return { error: revokeErrorFrom(error) };
+      },
+      clearLocal: () => undefined,
+    },
+    2
+  );
+  return { kind: "ok", userId, tempRevoked };
+}
+
+/**
+ * Ask Supabase to send the recovery mail. `redirectTo` is built ONLY from the
+ * server constant DASHBOARD_PUBLIC_URL (C4), never from a request header.
+ */
+export async function sendRecoveryEmail(
+  cfg: AuthConfig,
+  email: string,
+  redirectTo: string
+): Promise<{ error: unknown }> {
+  const detached = createDetachedAuthClient(cfg);
+  const { error } = await detached.auth.resetPasswordForEmail(email, { redirectTo });
+  return { error };
 }

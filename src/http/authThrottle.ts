@@ -33,6 +33,20 @@ export function linkBucketKey(ipKey: string): string {
   return "link|" + ipKey;
 }
 
+/**
+ * PR 5: the `/forgot-password` keyspaces. Every admitted request sends (or
+ * tries to send) a mail, so each one counts. The email key is distinct from
+ * the sign-in `em:` key on purpose: someone requesting resets for a victim's
+ * address must not be able to put that address into sign-in backoff.
+ */
+export function resetBucketKey(ipKey: string): string {
+  return "reset|" + ipKey;
+}
+
+export function resetEmailKey(email: string): string {
+  return "rst:" + emailKey(email);
+}
+
 /** True for the shared bucket in any keyspace (`shared`, `link|shared`). */
 export function isSharedBucket(key: string): boolean {
   return key === SHARED_BUCKET || key.endsWith("|" + SHARED_BUCKET);

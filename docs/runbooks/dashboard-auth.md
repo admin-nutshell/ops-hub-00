@@ -12,6 +12,8 @@ Nothing in this runbook needs a secret in chat, a file or a workflow input.
 
 **Why it happens.** The throttle (`src/http/authThrottle.ts`) is in memory. After repeated wrong passwords for an email, that email backs off; a burst from one network can also fill the per-IP or shared bucket (`DASHBOARD_TRUST_XFF` unset = one shared bucket for everyone). Someone else typing wrong passwords for the founder's email can therefore lock the founder out for a while.
 
+**The profile password check shares that budget (accepted trade-off, ADR-0011 PR 5).** Wrong-password guessing through `/login` and the "current password" check on the Profile page use the same per-email backoff. An attacker who holds the basic-auth credential can therefore keep the owner from changing their password for as long as the attack lasts. The unlock is the same restart as below; signing out of every device and the reset email are unaffected.
+
 **Two separate keyspaces (PR 4b-ii, N1/N2).**
 - **Sign-in** (`/login`): per-email backoff plus the per-IP / shared bucket. Counts failed sign-ins.
 - **Email links** (`POST /auth/confirm`, the "Continue" button): its own `link|<ip>` / `link|shared` bucket. It counts **every** attempt (each one calls Supabase), so it caps how often we call `verifyOtp`. With `DASHBOARD_TRUST_XFF` unset that is 50 link confirmations per 15 minutes for everyone together.
@@ -26,7 +28,7 @@ A flood in one keyspace cannot lock out the other: a burst of fake "Continue" cl
 If it happens again soon, someone is guessing: leave the lockout in place, check the `auth.sign_in_failed` / `auth.sign_in_throttled` rows in `audit_log`, and post to `FOUNDER_QUEUE.md`.
 
 **Other ways in while locked out** (no restart needed):
-- The password-reset email (once PR 5 ships `/forgot-password`) is a separate path with its own throttle bucket.
+- The password-reset email (`/forgot-password`, ADR-0011 PR 5) is a separate path with its own throttle keyspaces (`reset|<ip>` and a per-address `rst:` key), so a sign-in lockout does not block it and a reset flood does not lock sign-in. A restart clears them too. The page always answers the same way, so it cannot tell you whether an address has an account: check Supabase → Authentication → Users instead.
 - `DASHBOARD_AUTH=off` through the PR 3 provisioning workflow is the full rollback (Traefik basic auth still protects the dashboard). Never delete the `DASHBOARD_AUTH` row: unset means `enforce`.
 
 **Planned improvement (not built).** Once `DASHBOARD_TRUST_XFF=rightmost` is proven safe (ADR-0011 PR 4 notes, preconditions 1(1) and 1(2); the proof is run and recorded before the first invite, §6 step 5), key the per-email backoff on `(email, IP)` so one attacker cannot lock an email out from every network; each client then also gets its own link bucket. Until then the per-email cap and the link bucket stay global on purpose.

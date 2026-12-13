@@ -4,12 +4,14 @@ import { cookies } from "next/headers";
 import { authPagesAvailable } from "../../src/http/dashboardAuth";
 import { checkMembershipAndEnsureProfile } from "../../src/http/dashboardMembership";
 import { checkSetPasswordGate } from "../../src/http/dashboardEmailLink";
+import { readDisplayName } from "../../src/http/dashboardProfile";
 import {
   authPool,
   consumedSessions,
   createAuthClient,
   getAuthConfig,
   markerCookieName,
+  readAccountDetails,
   readValidatedClaims,
   validateSession,
   type CookieAdapter,
@@ -105,4 +107,29 @@ export async function setPasswordGate(): Promise<
     return { ok: false, reason: gate.ok ? "no_session" : gate.reason, userId: v?.userId ?? null };
   }
   return { ok: true, type: gate.type, userId: v.userId, sessionId: gate.sessionId };
+}
+
+export type AccountView = {
+  email: string | null;
+  lastSignInAt: string | null;
+  displayName: string;
+};
+
+/**
+ * Everything the Profile page shows. Email and last sign-in come from
+ * `getUser()` (read-only); the display name from `profiles` under RLS. The
+ * user id is the validated session's; it must also match the membership gate's
+ * (`expectedUserId`). Throws on any failure: the page shows a fixed message.
+ */
+export async function loadAccountView(expectedUserId: string): Promise<AccountView> {
+  const cfg = getAuthConfig();
+  if (!authPagesAvailable(cfg) || !cfg.projectId) throw new Error("profile unavailable");
+  const supabase = createAuthClient(cfg, await requestCookieJar());
+  const account = await readAccountDetails(supabase);
+  if (!account || account.userId !== expectedUserId) throw new Error("profile unavailable");
+  const displayName = await readDisplayName(authPool(), {
+    projectId: cfg.projectId,
+    userId: account.userId,
+  });
+  return { email: account.email, lastSignInAt: account.lastSignInAt, displayName };
 }

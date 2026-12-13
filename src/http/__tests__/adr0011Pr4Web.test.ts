@@ -336,6 +336,9 @@ describe("PR 4b: email links and set-password (N9)", () => {
         "type LoginState",
         "type ConfirmState",
         "type SetPasswordState",
+        "type ChangePasswordState",
+        "type SignOutEverywhereState",
+        "type ForgotPasswordState",
       ]).toContain(m[1].startsWith("async") ? "async function" : `type ${m[1].split(" ")[1]}`);
     }
   });
@@ -391,6 +394,159 @@ describe("PR 4b: email links and set-password (N9)", () => {
     expect(actions()).toContain(
       'console.error("[dashboard-auth] sign-in rejected: status " + f.status + " code " + f.code);'
     );
+  });
+});
+
+describe("PR 5: profile page, change password, sign out everywhere, /forgot-password", () => {
+  const actions = () => read(join(WEB, "lib", "authActions.ts"));
+  const core = () => read(join(WEB, "lib", "authCore.ts"));
+  const fnSlice = (src: string, name: string) => {
+    const start = src.indexOf(`export async function ${name}(`);
+    expect(start, name).toBeGreaterThan(-1);
+    const next = src.indexOf("\nexport ", start + 1);
+    return src.slice(start, next === -1 ? undefined : next);
+  };
+
+  it("/forgot-password is a public auth page in (auth), built exactly once", () => {
+    const pages = appFiles.filter((p) => urlPathOf(p) === "/forgot-password" && /page\./.test(p));
+    expect(pages.map(rel)).toEqual(["(auth)/forgot-password/page.tsx"]);
+  });
+
+  it("the profile flow module logs only fixed text (F10), and has no I/O of its own", () => {
+    const src = read(join(process.cwd(), "src", "http", "dashboardProfileFlow.ts"));
+    const calls = [...src.matchAll(/\blog\(([^;]*?)\);/gs)].map((m) => m[1]);
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (const arg of calls) expect(arg).not.toMatch(/email|password|token|cookie|\$\{/i);
+    expect(src).not.toMatch(/from "(next|react|pg|@supabase)/);
+    expect(src).not.toMatch(/console\.|process\.env|fetch\(/);
+  });
+
+  it("every profile action checks the origin before anything else", () => {
+    for (const name of ["changePassword", "signOutEverywhere", "requestPasswordReset"]) {
+      const body = fnSlice(actions(), name);
+      expect(body, name).toContain("await originOk()");
+      const first = body.indexOf("await originOk()");
+      for (const later of [
+        "requireMember()",
+        "profileMember()",
+        "runChangePassword(",
+        "runSignOutEverywhere(",
+        "runForgotPassword(",
+      ]) {
+        const at = body.indexOf(later);
+        if (at !== -1) expect(first, name + " " + later).toBeLessThan(at);
+      }
+    }
+  });
+
+  it("change password: the account's email and user id come from the session, never from the form", () => {
+    const body = fnSlice(actions(), "changePassword");
+    expect(body).toContain("const me = await profileMember();");
+    expect(body).toContain("const email = me.email;");
+    expect(body).not.toMatch(/form\.get\("(email|user_id|userId)"\)/);
+    expect(body).toContain(
+      "verifyCurrent: (password) => verifyCurrentPassword(cfg, email, password),"
+    );
+    expect(body).toContain("revokeOtherSessions: () => revokeOtherSessions(supabase),");
+    expect(body).toContain("throttle: authThrottle(),");
+  });
+
+  it("the current-password re-check uses a detached client and never the cookie jar", () => {
+    const c = core();
+    const fn = c.slice(c.indexOf("export async function verifyCurrentPassword("));
+    const body = fn.slice(0, fn.indexOf("\nexport ", 10));
+    expect(body).toContain("createDetachedAuthClient(cfg)");
+    expect(body).not.toMatch(/createAuthClient\(|requestCookieJar|jar\./);
+    // ... and the throwaway session it creates is revoked, strictly, twice.
+    expect(body).toContain('detached.auth.admin.signOut(t, "local")');
+    expect(body).toMatch(/\},\s*2\s*\);\s*return \{ kind: "ok", userId, tempRevoked \}/);
+    const det = c.slice(c.indexOf("export function createDetachedAuthClient("));
+    const detBody = det.slice(0, det.indexOf("\nexport ", 10));
+    expect(detBody).toContain("persistSession: false,");
+    expect(detBody).toContain("autoRefreshToken: false,");
+    expect(detBody).toContain("global: { fetch: fetchWithTimeout },");
+  });
+
+  it("sign out everywhere: global scope, only a clean answer counts, cookies cleared only after confirmation", () => {
+    const c = core();
+    const fn = c.slice(c.indexOf("export async function revokeAllSessions("));
+    const body = fn.slice(0, fn.indexOf("\nexport ", 10));
+    expect(body).toContain('supabase.auth.admin.signOut(token, "global")');
+    expect(body).toContain('code: "global_failed"');
+    expect(body).not.toContain("revokeErrorFrom"); // session_not_found must NOT count as confirmed
+    expect(body).toContain("clearLocal: () => undefined,");
+    const act = fnSlice(actions(), "signOutEverywhere");
+    expect(act).toContain("revokeAll: () => revokeAllSessions(supabase),");
+    expect(act).toContain("clearCookies: () => clearAuthCookies(cfg, jar),");
+    expect(act).toContain('if (result.kind === "signed_out") redirect("/login");');
+  });
+
+  it("forgot password: redirectTo from the server constant only; detached client; no header-derived URL", () => {
+    const body = fnSlice(actions(), "requestPasswordReset");
+    expect(body).toContain('buildRedirectTo(cfg.publicUrl, "/auth/confirm")');
+    expect(body).not.toMatch(
+      /createAuthClient\(|requestCookieJar|get\("(host|origin|referer|x-forwarded-host)"\)/
+    );
+    expect(body).toContain("sendReset: (email) => sendRecoveryEmail(cfg, email, redirectTo),");
+    expect(body).toContain("minDurationMs: FORGOT_MIN_DURATION_MS,");
+    // Supabase, the audit write and the throttle settle run after the answer
+    // (response time must not depend on them).
+    expect(body).toMatch(
+      /background: \(task\) =>\s*after\(async \(\) => \{\s*try \{\s*await task\(\);/
+    );
+    // The only header it reads is the client address chain, for the throttle.
+    expect([...body.matchAll(/h\.get\("([^"]+)"\)/g)].map((m) => m[1])).toEqual([
+      "x-forwarded-for",
+    ]);
+    const c = core();
+    const send = c.slice(c.indexOf("export async function sendRecoveryEmail("));
+    expect(send).toContain("createDetachedAuthClient(cfg)");
+    expect(send).toContain("resetPasswordForEmail(email, { redirectTo })");
+  });
+
+  it("the forgot-password page reveals nothing about accounts and is never pre-rendered", () => {
+    const page = read(join(APP, "(auth)", "forgot-password", "page.tsx"));
+    expect(page).toContain('export const dynamic = "force-dynamic";');
+    expect(page).not.toMatch(/searchParams|cookies\(|headers\(/);
+    const form = read(join(APP, "(auth)", "forgot-password", "ForgotPasswordForm.tsx"));
+    expect(form).toContain("If an account exists for that address");
+    expect(form).toContain("useActionState(requestPasswordReset, initial)");
+  });
+
+  it("the display-name write: user from the validated session, behind the gate, origin-checked", () => {
+    const src = read(join(WEB, "lib", "writeQueries.ts"));
+    const body = src.slice(src.indexOf("export async function writeDisplayName("));
+    expect(body.indexOf("await assertMember();")).toBeGreaterThan(0);
+    expect(body.indexOf("await assertMember();")).toBeLessThan(
+      body.indexOf("assertTrustedOrigin(origin);")
+    );
+    expect(body.indexOf("assertTrustedOrigin(origin);")).toBeLessThan(
+      body.indexOf("updateDisplayName(")
+    );
+    expect(body).toContain("userId: gate.userId");
+    expect(body).not.toMatch(/rawPayload[^;]*user/i);
+    expect(body).toContain('gate.kind !== "member"');
+  });
+
+  it("the Profile link only appears for a signed-in member (the off-mode markup is untouched)", () => {
+    const src = read(join(WEB, "components", "TopBar.tsx"));
+    const member = src.indexOf('gate.kind === "member" ?');
+    const link = src.indexOf('href="/profile"');
+    const off = src.indexOf(") : (", member);
+    expect(member).toBeGreaterThan(0);
+    expect(link).toBeGreaterThan(member);
+    expect(link).toBeLessThan(off);
+  });
+
+  it("the profile page loads identity from getUser() and must match the membership gate's user", () => {
+    const auth = read(join(WEB, "lib", "auth.ts"));
+    const body = auth.slice(auth.indexOf("export async function loadAccountView("));
+    expect(body).toContain("readAccountDetails(supabase)");
+    expect(body).toContain("account.userId !== expectedUserId");
+    const page = read(join(APP, "(protected)", "profile", "page.tsx"));
+    expect(page).toContain("loadAccountView(userId)");
+    // Email and last sign-in are rendered as text, never as inputs.
+    expect(page).not.toMatch(/<input/);
   });
 });
 
@@ -453,6 +609,17 @@ describe("server-side only (ADR §1)", () => {
         "SETPW_MISMATCH",
         "SETPW_REJECTED",
         'SETPW_NO_ACCESS, done: "no_access"',
+        // PR 5: every new message is a fixed constant or a fixed-constant carrier.
+        "PROFILE_UNAVAILABLE",
+        "PW_SAME",
+        "PW_CURRENT_WRONG",
+        "PW_REAUTH",
+        "PW_REFUSED",
+        "PW_UNAVAILABLE",
+        "SIGNOUT_ALL_FAILED",
+        "me.error",
+        'null, done: result.othersRevoked ? "changed" : "changed_others_unconfirmed"',
+        'null, done: "sent"',
       ]).toContain(r);
   });
 
