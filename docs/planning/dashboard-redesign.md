@@ -24,7 +24,7 @@ Next.js app in `web/`, at `https://ops-dashboard-staging.inatechshell.ca/`, behi
 | Screen | What it shows | Notes |
 |---|---|---|
 | **Products** (home) | One card per connected product: repo, autonomy level, open findings, open draft PRs, last scan, cost this month | Product switcher in the top bar |
-| **Connect a repo** | Lists repos the GitHub App can already access; pick one; creates the product with autonomy = off | Own-account repos only, read-only start (founder decision 2026-12-06). Needs sign-in first. |
+| **Connect a repo** | Lists repos the GitHub App can already access; pick one; creates the product at autonomy = detect (watch only; "paused"/off is the only alternative) | Own-account repos only, read-only start (founder decision 2026-12-06). Needs sign-in first. Design: ADR-0013. |
 | **Findings** | Findings list with severity/state; finding detail with the raw alert, attempts, and links | Extends today's findings panel |
 | **Fix review** | For one attempt: the proposed diff, the sandbox result (build/lint/test), the draft PR link, a "close / retry" action | The step missing from the first live run: the first proposed fix was wrong and only a human noticed |
 | **Autonomy & kill switch** | Per product and change type: detect / propose / gated / full auto; one global kill switch | The core control of the platform (plan file). Highest-risk screen: needs its own security review |
