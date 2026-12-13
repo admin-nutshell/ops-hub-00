@@ -4,6 +4,18 @@
 
 ---
 
+## FQ-84 — Staging dashboard basic-auth hash exposed in public Actions logs
+
+**Filed:** 2026-12-13
+**Filed by:** Coordinator (found by the Security Lead during the invite diagnosis)
+**Needs:** Authorization
+**Context:** `diagnose-dashboard-staging.yml` prints the app's decoded Traefik labels, including the basic-auth user name and an APR1-MD5 password hash, into public job logs (runs `30122055226` of 2026-07-24 and `29584777395` of 2026-07-17 are still retained; older runs were not checked). Shape was checked only, no value was read. While `DASHBOARD_AUTH=off`, basic auth is the only perimeter on the staging dashboard, including its write routes, and APR1-MD5 is cheap to crack offline. Unknown: whether the 2026-12-07 `apply-dashboard-basic-auth.yml` run changed the password (the two leaked values differ in length).
+**Options:** A: rotate the staging basic-auth password now, delete those run logs, and redact or retire the workflow / B: delete the logs and fix the workflow only (accept the risk if the password already changed on 2026-12-07)
+**Recommendation:** A. Rotation is cheap and removes the doubt about whether the leaked hash is current.
+**Deadline:** today
+
+---
+
 ## FQ-83 — AI cost sync has been broken since 2026-11-16 (LangFuse removed the endpoint it reads)
 
 **Filed:** 2026-12-12
