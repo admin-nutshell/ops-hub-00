@@ -129,7 +129,7 @@ export async function runChangePassword(
     if (verified.kind === "ok" && verified.userId !== input.userId) {
       // The email on the session must belong to this very user. If not, do not
       // trust the check.
-      deps.log("[dashboard-auth] password re-check answered for a different user (denying)");
+      deps.log("[dashboard-auth] credential re-check answered for a different user (denying)");
       verified = { kind: "unavailable" };
     }
     if (verified.kind === "ok") outcome = "success";
@@ -235,11 +235,13 @@ export async function runSignOutEverywhere(
 // ---------------------------------------------------------------------------
 
 /**
- * Every answered request takes at least this long, so an unknown address (no
- * mail to send) and a known one (a mail handed to SMTP) look alike. It cannot
- * hide a Supabase call that takes longer than this (see the PR notes).
+ * Every answered request takes exactly this long (measured from the start),
+ * whatever Supabase does: the Supabase call, its log line, the audit write and
+ * the throttle settle all run in the BACKGROUND (`deps.background`), never on
+ * the response path. So an unknown address (no mail to send) and a known one
+ * (a mail handed to SMTP, which can be slow) cannot be told apart by timing.
  */
-export const FORGOT_MIN_DURATION_MS = 2500;
+export const FORGOT_MIN_DURATION_MS = 1500;
 
 export type ForgotPasswordDeps = {
   /** `resetPasswordForEmail(email, { redirectTo })` on a DETACHED client; redirectTo is the server constant. */
@@ -249,6 +251,11 @@ export type ForgotPasswordDeps = {
   log(line: string): void;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /**
+   * Run `task` after the response is decided, without awaiting it. The real
+   * wiring is Next's `after()`; the task never throws (it catches everything).
+   */
+  background(task: () => Promise<void>): void;
   minDurationMs?: number;
 };
 
@@ -286,31 +293,42 @@ export async function runForgotPassword(
     }
     return { kind: "throttled" };
   }
-  try {
-    let sendError: unknown = null;
+  const email = input.email;
+  // The slot stays reserved (in flight) until the background task settles it.
+  const task = async (): Promise<void> => {
     try {
-      sendError = (await deps.sendReset(input.email)).error ?? null;
-    } catch (err) {
-      sendError = err ?? new Error("thrown");
+      let sendError: unknown = null;
+      try {
+        sendError = (await deps.sendReset(email)).error ?? null;
+      } catch (err) {
+        sendError = err ?? new Error("thrown");
+      }
+      // Any error is swallowed: Supabase answers 429 for a known address
+      // requested twice within its cooldown but 200 for an unknown one, so
+      // surfacing it would be an account-existence oracle.
+      if (sendError !== null) {
+        const f = signInErrorLogFields(sendError);
+        deps.log(
+          "[dashboard-auth] recovery request not sent: status " + f.status + " code " + f.code
+        );
+      }
+      // Anonymous, no address, written for every admitted request whatever the answer.
+      await deps.audit("auth.password_reset_requested", null, {
+        reason: sendError === null ? "requested" : "send_error",
+      });
+    } catch {
+      // Nothing here may escape: an unhandled rejection would end the process.
+    } finally {
+      // Every admitted request counts: each one is a Supabase call and maybe a mail.
+      deps.throttle.settle(eKey, ipKey, "failure");
     }
-    // Any error is swallowed into the same answer: Supabase answers 429 for a
-    // known address requested twice within its cooldown but 200 for an unknown
-    // one, so surfacing it would be an account-existence oracle.
-    if (sendError !== null) {
-      const f = signInErrorLogFields(sendError);
-      deps.log(
-        "[dashboard-auth] recovery request not sent: status " + f.status + " code " + f.code
-      );
-    }
-    // Anonymous, no address, written for every admitted request whatever the
-    // answer, so the audit write time does not depend on the account either.
-    await deps.audit("auth.password_reset_requested", null, {
-      reason: sendError === null ? "requested" : "send_error",
-    });
-  } finally {
-    // Every admitted request counts: each one is a Supabase call and maybe a mail.
-    deps.throttle.settle(eKey, ipKey, "failure");
-    await pad();
+  };
+  try {
+    deps.background(task);
+  } catch {
+    // Could not even schedule it: run it inline rather than leak the slot.
+    await task();
   }
+  await pad();
   return { kind: "accepted" };
 }

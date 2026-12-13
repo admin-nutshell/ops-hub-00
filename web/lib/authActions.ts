@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { after } from "next/server";
 import { redirect } from "next/navigation";
 import {
   authPagesAvailable,
@@ -558,6 +559,16 @@ export async function requestPasswordReset(
       log: (line) => console.error(line),
       now: () => Date.now(),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      // Supabase, its log line, the audit write and the throttle settle all run
+      // after the answer is decided, so the response time never depends on them.
+      background: (task) =>
+        after(async () => {
+          try {
+            await task();
+          } catch {
+            // the task catches everything itself; this is only a last guard
+          }
+        }),
       minDurationMs: FORGOT_MIN_DURATION_MS,
     },
     { email: parseResetEmail(form.get("email")), ipKey }

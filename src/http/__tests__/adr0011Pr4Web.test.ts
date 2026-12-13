@@ -412,6 +412,15 @@ describe("PR 5: profile page, change password, sign out everywhere, /forgot-pass
     expect(pages.map(rel)).toEqual(["(auth)/forgot-password/page.tsx"]);
   });
 
+  it("the profile flow module logs only fixed text (F10), and has no I/O of its own", () => {
+    const src = read(join(process.cwd(), "src", "http", "dashboardProfileFlow.ts"));
+    const calls = [...src.matchAll(/\blog\(([^;]*?)\);/gs)].map((m) => m[1]);
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (const arg of calls) expect(arg).not.toMatch(/email|password|token|cookie|\$\{/i);
+    expect(src).not.toMatch(/from "(next|react|pg|@supabase)/);
+    expect(src).not.toMatch(/console\.|process\.env|fetch\(/);
+  });
+
   it("every profile action checks the origin before anything else", () => {
     for (const name of ["changePassword", "signOutEverywhere", "requestPasswordReset"]) {
       const body = fnSlice(actions(), name);
@@ -480,6 +489,11 @@ describe("PR 5: profile page, change password, sign out everywhere, /forgot-pass
     );
     expect(body).toContain("sendReset: (email) => sendRecoveryEmail(cfg, email, redirectTo),");
     expect(body).toContain("minDurationMs: FORGOT_MIN_DURATION_MS,");
+    // Supabase, the audit write and the throttle settle run after the answer
+    // (response time must not depend on them).
+    expect(body).toMatch(
+      /background: \(task\) =>\s*after\(async \(\) => \{\s*try \{\s*await task\(\);/
+    );
     // The only header it reads is the client address chain, for the throttle.
     expect([...body.matchAll(/h\.get\("([^"]+)"\)/g)].map((m) => m[1])).toEqual([
       "x-forwarded-for",

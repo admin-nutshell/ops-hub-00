@@ -297,29 +297,72 @@ function forgotDeps(over: Partial<ForgotPasswordDeps> = {}) {
   const audits: Audit[] = [];
   const logs: string[] = [];
   const throttle = new AuthThrottle();
+  const pending: Promise<void>[] = [];
   const deps: ForgotPasswordDeps = {
     sendReset: vi.fn(async () => ({ error: null })),
     audit: async (a, u, d) => void audits.push([a, u, d]),
     throttle,
     log: (l) => logs.push(l),
     now: () => t,
+    // Like production, the sleep is the only thing the response waits for; here
+    // it also lets the background work finish so assertions can read its effects.
     sleep: async (ms) => {
       sleeps.push(ms);
+      await Promise.all(pending);
       t += ms;
     },
+    background: (task) => void pending.push(task()),
     ...over,
   };
-  return { deps, sleeps, audits, logs, throttle, advance: (ms: number) => (t += ms) };
+  return { deps, sleeps, audits, logs, throttle, advance: (ms: number) => (t += ms), pending };
 }
 
 describe("runForgotPassword (no account-existence oracle)", () => {
-  it("answers 'accepted' and pads to the minimum duration for a known address", async () => {
+  it("answers 'accepted' and waits the fixed duration for a known address", async () => {
     const { deps, sleeps } = forgotDeps();
     expect(await runForgotPassword(deps, { email: EMAIL, ipKey: "ip:1.1.1.1" })).toEqual({
       kind: "accepted",
     });
     expect(deps.sendReset).toHaveBeenCalledWith(EMAIL);
     expect(sleeps).toEqual([FORGOT_MIN_DURATION_MS]);
+  });
+
+  it("the response time does not depend on how long Supabase takes (0 s, 3 s, 9 s)", async () => {
+    const seen: unknown[] = [];
+    for (const supabaseMs of [0, 3000, 9000]) {
+      let t = 5_000;
+      const sleeps: number[] = [];
+      const queued: Array<() => Promise<void>> = [];
+      const audits: Audit[] = [];
+      const throttle = new AuthThrottle();
+      const deps: ForgotPasswordDeps = {
+        // Supabase "takes" supabaseMs of the shared fake clock, but only once
+        // the background task runs, which is after the answer is decided.
+        sendReset: async () => {
+          t += supabaseMs;
+          return { error: null };
+        },
+        audit: async (a, u, d) => void audits.push([a, u, d]),
+        throttle,
+        log: () => undefined,
+        now: () => t,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          t += ms;
+        },
+        background: (task) => void queued.push(task),
+      };
+      const r = await runForgotPassword(deps, { email: EMAIL, ipKey: "ip:1.1.1.1" });
+      // The answer is already decided; the slot is still held; nothing ran yet.
+      expect(throttle.inFlight()).toBeGreaterThan(0);
+      expect(audits).toEqual([]);
+      for (const task of queued) await task();
+      expect(throttle.inFlight()).toBe(0);
+      seen.push([r, sleeps]);
+    }
+    expect(seen[1]).toEqual(seen[0]);
+    expect(seen[2]).toEqual(seen[0]);
+    expect(seen[0]).toEqual([{ kind: "accepted" }, [FORGOT_MIN_DURATION_MS]]);
   });
 
   it("gives the identical answer, duration and audit shape for every Supabase outcome", async () => {
@@ -341,7 +384,7 @@ describe("runForgotPassword (no account-existence oracle)", () => {
     for (const r of results) expect(r).toEqual(results[0]);
   });
 
-  it("a malformed address gets the same answer and the same minimum time, with no Supabase call, throttle slot or audit", async () => {
+  it("a malformed address gets the same answer and the same wait, with no Supabase call, throttle slot or audit", async () => {
     const { deps, sleeps, audits, throttle } = forgotDeps();
     expect(await runForgotPassword(deps, { email: null, ipKey: "ip:1.1.1.1" })).toEqual({
       kind: "accepted",
@@ -352,21 +395,34 @@ describe("runForgotPassword (no account-existence oracle)", () => {
     expect(throttle.size()).toBe(0);
   });
 
-  it("only pads the time still missing when Supabase was slow", async () => {
-    const f = forgotDeps();
-    f.deps.sendReset = vi.fn(async () => {
-      f.advance(1000);
-      return { error: null };
+  it("a background task that cannot be scheduled still runs and releases its slot", async () => {
+    const { deps, throttle } = forgotDeps({
+      background: () => {
+        throw new Error("no request scope");
+      },
     });
-    await runForgotPassword(f.deps, { email: EMAIL, ipKey: "ip:1.1.1.1" });
-    expect(f.sleeps).toEqual([FORGOT_MIN_DURATION_MS - 1000]);
-    const slow = forgotDeps();
-    slow.deps.sendReset = vi.fn(async () => {
-      slow.advance(FORGOT_MIN_DURATION_MS + 5000);
-      return { error: null };
+    expect(await runForgotPassword(deps, { email: EMAIL, ipKey: "ip:1.1.1.1" })).toEqual({
+      kind: "accepted",
     });
-    await runForgotPassword(slow.deps, { email: EMAIL, ipKey: "ip:1.1.1.1" });
-    expect(slow.sleeps).toEqual([]);
+    expect(deps.sendReset).toHaveBeenCalledTimes(1);
+    expect(throttle.inFlight()).toBe(0);
+  });
+
+  it("a background task never rejects, even when sending, logging and auditing all throw", async () => {
+    const { deps, throttle, pending } = forgotDeps({
+      sendReset: async () => {
+        throw new Error("network");
+      },
+      log: () => {
+        throw new Error("log");
+      },
+      audit: async () => {
+        throw new Error("audit");
+      },
+    });
+    await runForgotPassword(deps, { email: EMAIL, ipKey: "ip:1.1.1.1" });
+    await expect(Promise.all(pending)).resolves.toBeDefined();
+    expect(throttle.inFlight()).toBe(0);
   });
 
   it("audits anonymously with no address, whatever the answer", async () => {
@@ -445,7 +501,7 @@ describe("runForgotPassword (no account-existence oracle)", () => {
     expect(resetBucketKey("ip:1")).toBe("reset|ip:1");
   });
 
-  it("settles in-flight attempts even when audit or send misbehave", async () => {
+  it("settles in-flight attempts even when send misbehaves", async () => {
     const { deps, throttle } = forgotDeps({
       sendReset: async () => {
         throw new Error("network");
