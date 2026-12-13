@@ -1,12 +1,67 @@
 @import "tailwindcss";
 
-/* Design tokens — Ops Hub Theme v2 "Slate/Indigo" (dark), adopted standard.
-   Source of truth: docs/design/ops-dashboard-theme-v2.md (Option A, approved
-   by founder over the "Daylight Neutral" light alternative). Every future
-   screen (ticket portal, admin panels) should pull from these tokens instead
-   of inventing new ones — this is the reusable go-forward design system, not
-   a one-off restyle. */
+/* Design tokens — dashboard redesign, visual direction C: LIGHT by default
+   with a DARK toggle and bold status colours (docs/planning/dashboard-redesign.md
+   section 7). The utility names (bg-bg, text-text-muted, text-good, ...) are
+   unchanged from Theme v2, so every existing component picks up both themes
+   without edits; only the token VALUES differ per theme.
+
+   Light values are the @theme defaults. The dark values (the previous
+   "Slate/Indigo" Theme v2 palette, docs/design/ops-dashboard-theme-v2.md)
+   override the same custom properties under html[data-theme="dark"], which a
+   tiny inline script in app/layout.tsx sets before first paint (no flash).
+
+   Contrast (WCAG AA, 4.5:1 for text): text/text-muted/text-faint on bg and
+   surface, and good/warn/critical/triaged text on both the surface and their
+   own 12-22% tints, were checked for each theme. --color-accent is the fill
+   colour for primary buttons that carry dark label text (text-[#0a0d1a]), so
+   it is a light periwinkle in the light theme; blue text on light surfaces
+   uses --color-accent-text instead. */
 @theme {
+  --color-bg: #f4f6f9;
+  --color-surface: #ffffff;
+  --color-surface-raised: #eceff4;
+  --color-border: #d3d8e0;
+  --color-border-soft: #e4e8ee;
+  --color-text: #12161d;
+  --color-text-muted: #424b5a;
+  --color-text-faint: #596273;
+  --color-accent: #7f95ff;
+  --color-accent-text: #1d3a9e;
+  --color-on-accent: #ffffff;
+  --color-good: #066b43;
+  --color-warn: #8f3a0a;
+  --color-critical: #b0200f;
+  /* Categorical accent for the "triaged" ticket state — not one of the core
+     semantic tones (good/warn/critical/accent), just a distinct hue so the
+     ticket-state chips and pipeline stage bar stay visually distinguishable
+     from each other. */
+  --color-triaged: #6535c9;
+  --color-triaged-text: #5321b8;
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", ui-monospace, monospace;
+
+  /* Cards read as "raised" against the page background via a soft two-layer
+     shadow, not just border contrast. */
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.08), 0 8px 24px -14px rgba(16, 24, 40, 0.18);
+
+  /* Softer card radius than Tailwind's default rounded-xl (12px) — every
+     existing `rounded-xl` card/panel in the app becomes 14px from this one
+     override, so it doesn't need to be repeated per-component. */
+  --radius-xl: 14px;
+}
+
+/* Non-utility theme variables (not generated as Tailwind classes). */
+:root {
+  --skeleton-mid: #dde2ea;
+  --wash-a: rgb(47 91 234 / 5%);
+  --wash-b: rgb(6 107 67 / 3%);
+  color-scheme: light;
+}
+
+html[data-theme="dark"] {
   --color-bg: #0a0d13;
   --color-surface: #12151e;
   --color-surface-raised: #191d29;
@@ -14,31 +69,20 @@
   --color-border-soft: #1a1e2a;
   --color-text: #eef1f7;
   --color-text-muted: #9aa3b8;
-  --color-text-faint: #626c83;
+  --color-text-faint: #8791a8;
   --color-accent: #7c8cf8;
   --color-accent-text: #a4b0fa;
+  --color-on-accent: #0a0d1a;
   --color-good: #3ecf8e;
   --color-warn: #eaa64a;
-  --color-critical: #f2596f;
-  /* Categorical accent for the "triaged" ticket state — not one of the core
-     semantic tones (good/warn/critical/accent), just a distinct hue so the
-     ticket-state chips and pipeline stage bar stay visually distinguishable
-     from each other. */
+  --color-critical: #f77f90;
   --color-triaged: #c99ef3;
   --color-triaged-text: #d0aaf5;
-
-  --font-sans:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", ui-monospace, monospace;
-
-  /* Cards read as "raised" against the page background via a soft two-layer
-     shadow, not just border contrast (theme v2's elevation strategy). */
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -16px rgba(0, 0, 0, 0.55);
-
-  /* Softer card radius than Tailwind's default rounded-xl (12px) — every
-     existing `rounded-xl` card/panel in the app becomes 14px from this one
-     override, so it doesn't need to be repeated per-component. */
-  --radius-xl: 14px;
+  --skeleton-mid: #232941;
+  --wash-a: rgb(124 140 248 / 10%);
+  --wash-b: rgb(62 207 142 / 6%);
+  color-scheme: dark;
 }
 
 html,
@@ -49,12 +93,11 @@ body {
 }
 
 body {
-  /* Subtle ambient wash behind the console, matching the approved mockup.
-     Purely decorative (no content, no interaction); fixed so it doesn't
-     scroll with the page. */
+  /* Subtle ambient wash behind the console. Purely decorative (no content, no
+     interaction); fixed so it doesn't scroll with the page. */
   background-image:
-    radial-gradient(ellipse 1100px 600px at 10% -15%, rgb(124 140 248 / 10%), transparent),
-    radial-gradient(ellipse 800px 500px at 105% 5%, rgb(62 207 142 / 6%), transparent);
+    radial-gradient(ellipse 1100px 600px at 10% -15%, var(--wash-a), transparent),
+    radial-gradient(ellipse 800px 500px at 105% 5%, var(--wash-b), transparent);
   background-attachment: fixed;
 }
 
@@ -101,7 +144,7 @@ body {
   background: linear-gradient(
     90deg,
     var(--color-surface-raised),
-    #232941,
+    var(--skeleton-mid),
     var(--color-surface-raised)
   );
   background-size: 200% 100%;
@@ -121,4 +164,10 @@ body {
   .skeleton-line {
     animation: none;
   }
+}
+
+/* Visible keyboard focus for every interactive element, both themes. */
+:focus-visible {
+  outline: 2px solid var(--color-accent-text);
+  outline-offset: 2px;
 }

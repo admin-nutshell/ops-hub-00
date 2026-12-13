@@ -1,6 +1,7 @@
 import { loadScopeLabel } from "../lib/queries";
 import { requireMember } from "../lib/auth";
 import { signOut } from "../lib/authActions";
+import { ThemeToggle } from "./ThemeToggle";
 
 // Theme v2 note: the approved mockup (docs/design/ops-dashboard-mockup-v2-dark.html)
 // shows a "status-pill" here reading e.g. "All systems nominal". This restyle
@@ -28,7 +29,7 @@ export async function TopBar() {
       <div className="flex items-center gap-[13px]">
         <div
           className="flex h-8 w-8 items-center justify-center rounded-[9px] font-mono text-[13px] font-bold text-[#0a0d1a] shadow-[0_4px_14px_-4px_rgba(124,140,248,0.4)]"
-          style={{ background: "linear-gradient(155deg, var(--color-accent), #4c56c9)" }}
+          style={{ background: "linear-gradient(155deg, var(--color-accent), #6e82f0)" }}
         >
           OH
         </div>
@@ -45,20 +46,17 @@ export async function TopBar() {
           </div>
         </div>
       </div>
-      {gate.kind === "member" ? (
-        <div className="flex items-center gap-4 text-right font-mono text-[11px] text-text-faint">
-          <span>Read-only console · Sprint 6 (T-59)</span>
+      <div className="flex items-center gap-4 text-right font-mono text-[11px] text-text-faint">
+        <ThemeToggle />
+        <span>Read-only console · Sprint 6 (T-59)</span>
+        {gate.kind === "member" ? (
           <form action={signOut}>
             <button type="submit" className="underline hover:text-text">
               Sign out
             </button>
           </form>
-        </div>
-      ) : (
-        <div className="text-right font-mono text-[11px] text-text-faint">
-          Read-only console · Sprint 6 (T-59)
-        </div>
-      )}
+        ) : null}
+      </div>
     </div>
   );
 }
