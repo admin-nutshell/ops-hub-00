@@ -86,7 +86,10 @@ async function withWriteTransaction<T>(
   }
 }
 
-const ACTOR = "dashboard"; // FQ-66/T-77 (Option B): single shared credential, no per-user identity.
+// FQ-66/T-77 (Option B) default: single shared credential, no per-user identity.
+// ADR-0011 PR 6: web/lib/writeQueries.ts passes `user:<uuid>` for a signed-in
+// member (derived from the verified session only); this default is the DASHBOARD_AUTH=off actor.
+const ACTOR = "dashboard";
 
 // ===========================================================================
 // Surface 1 — SLA target write (tenants.sla_config, tenant-scoped)

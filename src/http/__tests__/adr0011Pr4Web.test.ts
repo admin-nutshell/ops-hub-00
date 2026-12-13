@@ -154,7 +154,34 @@ describe("route coverage: gated or explicitly public", () => {
     const src = read(join(WEB, "lib", "writeQueries.ts"));
     const fns = [...src.matchAll(/export async function (\w+)\([^)]*\) \{\n {2}(.*)\n/g)];
     expect(fns.length).toBeGreaterThanOrEqual(6);
-    for (const m of fns) expect([m[1], m[2]]).toEqual([m[1], "await assertMember();"]);
+    // PR 6: the three audited writes take the audit actor from the gate's return value.
+    const gated = (line: string) =>
+      line === "await assertMember();" || line === "const actor = await assertMember();"
+        ? "await assertMember();"
+        : line;
+    for (const m of fns) expect([m[1], gated(m[2])]).toEqual([m[1], "await assertMember();"]);
+  });
+
+  it("PR 6: audited writes pass the gate-derived actor, never request input", () => {
+    const src = read(join(WEB, "lib", "writeQueries.ts"));
+    for (const [fn, call] of [
+      ["writeSlaConfig", "updateSlaConfig(pool(), scope, patch, actor)"],
+      [
+        "writeModelRouting",
+        "upsertModelRouting(pool(), { projectId: scope.projectId }, input, actor)",
+      ],
+      [
+        "writeFeatureFlagToggle",
+        "toggleFeatureFlag(pool(), { projectId: scope.projectId }, input, actor)",
+      ],
+    ] as const) {
+      const start = src.indexOf(`export async function ${fn}(`);
+      const body = src.slice(start, src.indexOf("\n}\n", start));
+      expect(body).toContain("const actor = await assertMember();");
+      expect(body).toContain(call);
+      expect(body.match(/\bactor\s*=/g)).toHaveLength(1);
+      expect(body).not.toMatch(/(rawPayload|origin)[^;\n]*actor/i);
+    }
   });
 
   it("writeQueries' origin check uses the enforce-aware allowlist rule", () => {

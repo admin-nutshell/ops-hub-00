@@ -470,7 +470,7 @@ PR 2 (#604) was merged. The founder applied both migration files in the Supabase
 - Every non-auth path is passed through before any Supabase client exists: no network call, no cookie, no query.
 - `requireMember()` returns at once.
 - The write routes' origin check is exactly today's rule.
-- The audit actor for existing writes stays `"dashboard"` (PR 6 changes it).
+- The audit actor for existing writes stays `"dashboard"` (PR 6 changed it only for a signed-in member under `enforce`; see PR 6 notes).
 
 Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request carrying `token_hash` on any other path is sent to a clean `/login`. Unit tests and static tests pin all of this.
 
@@ -637,3 +637,12 @@ Where `DASHBOARD_PUBLIC_URL` is set (staging), `/login` is served. A request car
 - Timing independence is proven in a unit test with a fake clock (Supabase taking 0 s, 3 s and 9 s gives the same answer and the same wait). The real behaviour of `after()` on the standalone server, and the real 1.5 s answer time, are not exercised offline. The throttle count is recorded **at admission**, before any Supabase call (R1): if it were recorded when the background task finished, an email lock's `lockedUntil` and an IP window's start would carry Supabase's answer time, and the moment a lock lifted would reveal whether the address has an account. A fake-clock test asserts the lock and the IP window are identical for Supabase taking 0 s, 3 s or 9 s and for every outcome. No in-flight slot is held across the background task.
 - `auth.password_reset_requested` is written once per **admitted** request (up to 50 per 15 minutes across the shared bucket), a deliberate deviation from "one row per window": it is an event, not a failure, and the throttle bounds it. A `change password` whose `updateUser` fails or is unavailable is audited as `auth.password_change_refused` (reason `update_unavailable`, `update_refused` or `reauth_needed`), since a lost response may still have changed the password.
 - Behaviour of `signOut(scope: global)` against the real project, and that the second browser is logged out.
+
+### PR 6 notes (2026-12-13): existing write routes record the signed-in user as audit actor
+
+- **Actor value.** `user:<uuid>`, the same shape the `auth.*` and `profile.update` rows already use. It is not an email and not a display name: audit rows stay free of personal data, and a display name is user-editable so it is not an identity. (The ADR never specified a separate "handle"; `user:<uuid>` is the identity, and the display name can be joined from `profiles` when a human-readable view is built.)
+- **Source.** Only the server-verified session. `assertMember()` in `web/lib/writeQueries.ts` now returns the actor, decided by the pure `resolveWriteActor(gate)` in `src/http/dashboardAuditActor.ts`. Nothing from the request body, headers or origin info can reach it. A malformed user id fails closed (503) instead of becoming an actor.
+- **Under `DASHBOARD_AUTH=off`** the actor is exactly `"dashboard"` (unchanged, byte for byte).
+- **Routes changed (3):** `POST /api/settings/sla` (`sla_config.update`), `POST /api/settings/model-routing` (`agent_model_routing` upsert; `updated_by` carries the same actor), `POST /api/settings/feature-flags` (`feature_flag.toggle`). The actor goes into the existing same-transaction `audit_log` INSERT, so atomicity is unchanged.
+- **Not changed.** `/api/profile/display-name` already used `user:<uuid>`. The three trigger routes (`repo-inspect`, `vuln-detect`, `fix-author`) write no `audit_log` row from `web/`; they only dispatch an Inngest event, so there is nothing to stamp there. Attributing the user on those events would change the event contracts and the Inngest handlers and is left for a separate decision.
+- **Still asserted, not proven.** `audit_log_insert` is `with check (true)`, so the actor is asserted by the app, not proven by the database (F11, unchanged).

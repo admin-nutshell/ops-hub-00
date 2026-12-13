@@ -33,6 +33,7 @@ import {
   updateDisplayName,
   validateDisplayName,
 } from "../../src/http/dashboardProfile";
+import { resolveWriteActor } from "../../src/http/dashboardAuditActor";
 import { requireMember } from "./auth";
 
 export { SettingsWriteError, ValidationError };
@@ -90,21 +91,16 @@ function assertTrustedOrigin(origin: RequestOriginInfo): void {
 
 // ADR-0011 §1 — the membership gate on every route-handler binding (a proxy
 // can be bypassed). Under DASHBOARD_AUTH=off requireMember() returns at once
-// with no lookup, so writes behave exactly as today. Audit actor stays
-// "dashboard" until PR 6.
-async function assertMember(): Promise<void> {
-  const gate = await requireMember();
-  switch (gate.kind) {
-    case "off":
-    case "member":
-      return;
-    case "unauthenticated":
-      throw new SettingsWriteError("unauthenticated", 401);
-    case "forbidden":
-      throw new SettingsWriteError("forbidden", 403);
-    case "unavailable":
-      throw new SettingsWriteError("auth unavailable", 503);
-  }
+// with no lookup, so writes behave exactly as today.
+//
+// ADR-0011 PR 6 — returns the audit actor for the write: "dashboard" under
+// `off` (unchanged), `user:<uuid>` for a signed-in member. It is derived ONLY
+// from the server-verified session (requireMember), never from the request
+// body or headers.
+async function assertMember(): Promise<string> {
+  const decision = resolveWriteActor(await requireMember());
+  if (!decision.ok) throw new SettingsWriteError(decision.message, decision.status);
+  return decision.actor;
 }
 
 function requireScope() {
@@ -124,27 +120,27 @@ function requireProductScope() {
 }
 
 export async function writeSlaConfig(rawPayload: unknown, origin: RequestOriginInfo) {
-  await assertMember();
+  const actor = await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const patch = validateSlaPatch(rawPayload);
-  return updateSlaConfig(pool(), scope, patch);
+  return updateSlaConfig(pool(), scope, patch, actor);
 }
 
 export async function writeModelRouting(rawPayload: unknown, origin: RequestOriginInfo) {
-  await assertMember();
+  const actor = await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const input = validateModelRoutingInput(rawPayload);
-  return upsertModelRouting(pool(), { projectId: scope.projectId }, input);
+  return upsertModelRouting(pool(), { projectId: scope.projectId }, input, actor);
 }
 
 export async function writeFeatureFlagToggle(rawPayload: unknown, origin: RequestOriginInfo) {
-  await assertMember();
+  const actor = await assertMember();
   assertTrustedOrigin(origin);
   const scope = requireScope();
   const input = validateFeatureFlagInput(rawPayload);
-  return toggleFeatureFlag(pool(), { projectId: scope.projectId }, input);
+  return toggleFeatureFlag(pool(), { projectId: scope.projectId }, input, actor);
 }
 
 // Product-domain reboot (S1) — dispatches ops-hub/repo.inspect.requested for
