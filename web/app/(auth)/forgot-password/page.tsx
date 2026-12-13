@@ -16,17 +16,17 @@ export default function ForgotPasswordPage() {
   return (
     <main className="mx-auto flex max-w-[380px] flex-col gap-5 px-8 pt-24">
       <div>
-        <h1 className="text-[17px] font-[650]">Ops Hub</h1>
-        <p className="text-[13px] text-text-faint">
+        <h1 className="text-page font-[650]">Ops Hub</h1>
+        <p className="text-meta text-text-faint">
           Enter your email address and we will send a link to choose a new password.
         </p>
       </div>
       {available ? (
         <ForgotPasswordForm />
       ) : (
-        <p className="text-[14px] text-text-faint">Password reset is not available right now.</p>
+        <p className="text-body text-text-faint">Password reset is not available right now.</p>
       )}
-      <Link href="/login" className="text-[13px] text-text-faint underline">
+      <Link href="/login" className="text-meta text-text-faint underline">
         Back to sign in
       </Link>
     </main>

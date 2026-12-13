@@ -26,7 +26,7 @@ export async function TicketQueue() {
 
   if (tickets.length === 0) {
     return (
-      <div className="rounded-xl border border-border bg-surface p-8 text-center text-sm text-text-muted shadow-card">
+      <div className="rounded-xl border border-border bg-surface p-8 text-center text-body text-text-muted shadow-card">
         No open tickets right now — queue is empty.
       </div>
     );
@@ -36,24 +36,24 @@ export async function TicketQueue() {
     <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-card">
       <div className="flex items-center justify-between border-b border-border-soft px-[22px] py-[17px]">
         <div>
-          <h2 className="text-[13px] font-[650]">Ticket queue</h2>
-          <p className="mt-0.5 max-w-xl text-[11px] text-text-faint">
+          <h2 className="text-heading font-[650]">Ticket queue</h2>
+          <p className="mt-0.5 max-w-xl text-meta text-text-faint">
             SLA remaining is measured from creation to the response target continuously — it does
             not stop once a ticket is marked responded. The SLA attainment tile above only counts
             new/triaged tickets toward its live breach count, so a negative value here on an
             already-responded ticket is not double-counted there.
           </p>
         </div>
-        <span className="shrink-0 font-mono text-xs text-text-faint">{tickets.length} open</span>
+        <span className="shrink-0 font-mono text-meta text-text-faint">{tickets.length} open</span>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[660px] border-collapse text-sm">
+        <table className="w-full min-w-[660px] border-collapse text-body">
           <thead>
             <tr>
               {["Ticket", "Tenant", "State", "SLA remaining", "Age"].map((h) => (
                 <th
                   key={h}
-                  className="border-b border-border-soft px-[22px] py-[11px] text-left text-[10.5px] font-[650] tracking-[0.06em] text-text-faint uppercase whitespace-nowrap"
+                  className="border-b border-border-soft px-[22px] py-[11px] text-left text-label font-[650] tracking-[0.06em] text-text-faint uppercase whitespace-nowrap"
                 >
                   {h}
                 </th>
@@ -72,9 +72,9 @@ export async function TicketQueue() {
                       className={`h-7 w-[3px] shrink-0 rounded-[2px] ${URGENCY_BAR[t.urgency ?? ""] ?? "bg-text-faint"}`}
                     />
                     <div>
-                      <div className="text-[13px] font-semibold">{t.title}</div>
-                      <div className="mt-0.5 text-[11.5px] text-text-muted">
-                        <span className="font-mono text-[11px] text-text-faint">
+                      <div className="text-meta font-semibold">{t.title}</div>
+                      <div className="mt-0.5 text-meta text-text-muted">
+                        <span className="font-mono text-meta text-text-faint">
                           #{t.id.slice(0, 8)}
                         </span>{" "}
                         · {t.category ?? "uncategorized"} · {t.urgency ?? "untriaged"}
@@ -82,16 +82,16 @@ export async function TicketQueue() {
                     </div>
                   </div>
                 </td>
-                <td className="px-[22px] py-[13px] text-xs text-text-muted">{t.tenantName}</td>
+                <td className="px-[22px] py-[13px] text-meta text-text-muted">{t.tenantName}</td>
                 <td className="px-[22px] py-[13px]">
                   <span
-                    className={`inline-flex rounded-md px-2.5 py-[3px] text-[11px] font-[650] whitespace-nowrap ${STATE_CHIP[t.state] ?? "bg-surface-raised text-text-muted"}`}
+                    className={`inline-flex rounded-md px-2.5 py-[3px] text-label font-[650] whitespace-nowrap ${STATE_CHIP[t.state] ?? "bg-surface-raised text-text-muted"}`}
                   >
                     {t.state}
                   </span>
                 </td>
                 <td
-                  className={`px-[22px] py-[13px] font-mono text-xs tabular-nums ${
+                  className={`px-[22px] py-[13px] font-mono text-meta tabular-nums ${
                     t.minutesRemaining < 0
                       ? "font-[650] text-critical"
                       : t.minutesRemaining < t.targetMinutes * 0.2
@@ -101,7 +101,7 @@ export async function TicketQueue() {
                 >
                   {formatMinutes(t.minutesRemaining)}
                 </td>
-                <td className="px-[22px] py-[13px] font-mono text-xs tabular-nums text-text">
+                <td className="px-[22px] py-[13px] font-mono text-meta tabular-nums text-text">
                   {formatAge(t.createdAt)}
                 </td>
               </tr>

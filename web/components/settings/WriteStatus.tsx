@@ -30,7 +30,7 @@ export function WriteStatus({ state }: { state: WriteStatusState }) {
 
   if (state.kind === "saving") {
     return (
-      <div role="status" aria-live="polite" className="text-xs text-text-faint">
+      <div role="status" aria-live="polite" className="text-meta text-text-faint">
         Saving…
       </div>
     );
@@ -41,7 +41,7 @@ export function WriteStatus({ state }: { state: WriteStatusState }) {
       <div
         role="status"
         aria-live="polite"
-        className="rounded-lg border border-good/30 bg-good/[0.12] px-3 py-2 text-xs text-good"
+        className="rounded-lg border border-good/30 bg-good/[0.12] px-3 py-2 text-meta text-good"
       >
         {state.message}
       </div>
@@ -53,7 +53,7 @@ export function WriteStatus({ state }: { state: WriteStatusState }) {
       <div
         role="status"
         aria-live="polite"
-        className="rounded-lg border border-warn/30 bg-warn/[0.12] px-3 py-2 text-xs text-warn"
+        className="rounded-lg border border-warn/30 bg-warn/[0.12] px-3 py-2 text-meta text-warn"
       >
         {state.message}
       </div>
@@ -64,11 +64,11 @@ export function WriteStatus({ state }: { state: WriteStatusState }) {
     <div
       role="alert"
       aria-live="assertive"
-      className="flex flex-col gap-1 rounded-lg border border-critical/30 bg-critical/[0.12] px-3 py-2 text-xs text-critical"
+      className="flex flex-col gap-1 rounded-lg border border-critical/30 bg-critical/[0.12] px-3 py-2 text-meta text-critical"
     >
       <span>{state.message}</span>
       {state.detail && state.detail !== state.message ? (
-        <span className="font-mono text-[10.5px] text-critical/70">{state.detail}</span>
+        <span className="font-mono text-meta text-critical/70">{state.detail}</span>
       ) : null}
     </div>
   );

@@ -24,14 +24,14 @@ export default async function FindingsPage() {
   if (blocked) return blocked;
 
   return (
-    <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-8 pt-8 pb-[72px]">
+    <main className="mx-auto flex max-w-[1320px] flex-col gap-[30px] px-4 pt-6 sm:px-8 sm:pt-8 pb-[72px]">
       <Suspense fallback={<div className="h-14 animate-pulse rounded-xl bg-surface" />}>
         <TopBar />
       </Suspense>
 
       <NavTabs active="findings" />
 
-      <h1 className="text-[22px] font-[650]">Findings</h1>
+      <h1 className="text-page font-[650]">Findings</h1>
 
       <Suspense fallback={<PanelSkeleton rows={6} />}>
         <RepoInspectPanel />

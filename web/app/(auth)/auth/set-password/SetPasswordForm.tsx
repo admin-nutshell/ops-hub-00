@@ -10,11 +10,11 @@ const initial: SetPasswordState = { error: null };
 export function SetPasswordForm() {
   const [state, action, pending] = useActionState(setPassword, initial);
   if (state.done === "no_access") {
-    return <p className="text-[14px] text-text-faint">{state.error}</p>;
+    return <p className="text-body text-text-faint">{state.error}</p>;
   }
   return (
     <form action={action} className="flex flex-col gap-3" autoComplete="on">
-      <label className="flex flex-col gap-1 text-[13px]">
+      <label className="flex flex-col gap-1 text-meta">
         New password
         <input
           name="password"
@@ -25,7 +25,7 @@ export function SetPasswordForm() {
           className="rounded-md border border-border-soft bg-surface px-3 py-2"
         />
       </label>
-      <label className="flex flex-col gap-1 text-[13px]">
+      <label className="flex flex-col gap-1 text-meta">
         Repeat it
         <input
           name="confirm"
@@ -37,14 +37,14 @@ export function SetPasswordForm() {
         />
       </label>
       {state.error ? (
-        <p role="alert" className="text-[13px] text-red-400">
+        <p role="alert" className="text-meta text-red-400">
           {state.error}
         </p>
       ) : null}
       <button
         type="submit"
         disabled={pending}
-        className="mt-1 rounded-md bg-accent px-3 py-2 text-[14px] font-[600] text-[#0a0d1a] disabled:opacity-60"
+        className="mt-1 rounded-md bg-accent px-3 py-2 text-meta font-[600] text-[#0a0d1a] disabled:opacity-60"
       >
         {pending ? "Saving…" : "Set password"}
       </button>

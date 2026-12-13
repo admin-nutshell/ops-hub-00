@@ -19,9 +19,9 @@ const TONE_GLYPH: Record<Tone, string> = {
 export function StatusChip({ tone, children }: { tone: Tone; children: React.ReactNode }) {
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12.5px] font-[650] ${TONE_CLASS[tone]}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-meta font-[650] ${TONE_CLASS[tone]}`}
     >
-      <span aria-hidden="true" className="text-[10px]">
+      <span aria-hidden="true" className="text-label">
         {TONE_GLYPH[tone]}
       </span>
       {children}

@@ -26,14 +26,14 @@ export async function PipelinePanel() {
   return (
     <div className="flex flex-col gap-[13px] rounded-xl border border-border bg-surface px-[22px] pt-[19px] pb-[22px] shadow-card">
       <div className="flex items-center justify-between">
-        <h2 className="text-[13px] font-[650]">Pipeline</h2>
-        <span className="font-mono text-xs text-text-faint">all tickets</span>
+        <h2 className="text-heading font-[650]">Pipeline</h2>
+        <span className="font-mono text-meta text-text-faint">all tickets</span>
       </div>
       {STAGES.map((s) => {
         const count = counts[s.key];
         return (
           <div key={s.key} className="flex items-center gap-3">
-            <div className="w-[88px] shrink-0 text-[11.5px] font-medium text-text-muted">
+            <div className="w-24 shrink-0 text-meta font-medium text-text-muted">
               {s.label}
             </div>
             <div className="h-[7px] flex-1 overflow-hidden rounded bg-surface-raised">
@@ -42,7 +42,7 @@ export async function PipelinePanel() {
                 style={{ width: `${Math.round((count / max) * 100)}%` }}
               />
             </div>
-            <div className="w-[30px] text-right font-mono text-[12.5px] font-[650] tabular-nums">
+            <div className="w-[30px] text-right font-mono text-meta font-[650] tabular-nums">
               {count}
             </div>
           </div>

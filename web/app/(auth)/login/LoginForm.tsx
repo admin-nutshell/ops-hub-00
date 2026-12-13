@@ -12,7 +12,7 @@ export function LoginForm({ next }: { next: string }) {
   return (
     <form action={action} className="flex flex-col gap-3" autoComplete="on">
       <input type="hidden" name="next" value={next} />
-      <label className="flex flex-col gap-1 text-[13px]">
+      <label className="flex flex-col gap-1 text-meta">
         Email
         <input
           name="email"
@@ -23,7 +23,7 @@ export function LoginForm({ next }: { next: string }) {
           className="rounded-md border border-border-soft bg-surface px-3 py-2"
         />
       </label>
-      <label className="flex flex-col gap-1 text-[13px]">
+      <label className="flex flex-col gap-1 text-meta">
         Password
         <input
           name="password"
@@ -34,14 +34,14 @@ export function LoginForm({ next }: { next: string }) {
         />
       </label>
       {state.error ? (
-        <p role="alert" className="text-[13px] text-red-400">
+        <p role="alert" className="text-meta text-red-400">
           {state.error}
         </p>
       ) : null}
       <button
         type="submit"
         disabled={pending}
-        className="mt-1 rounded-md bg-accent px-3 py-2 text-[14px] font-[600] text-[#0a0d1a] disabled:opacity-60"
+        className="mt-1 rounded-md bg-accent px-3 py-2 text-meta font-[600] text-[#0a0d1a] disabled:opacity-60"
       >
         {pending ? "Signing in…" : "Sign in"}
       </button>
