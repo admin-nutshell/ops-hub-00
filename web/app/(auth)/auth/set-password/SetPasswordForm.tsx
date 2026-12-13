@@ -7,10 +7,19 @@ const initial: SetPasswordState = { error: null };
 
 // No client-side Supabase (ADR §1): this form only posts to the setPassword
 // Server Action, which re-checks N9. Passwords are never echoed back.
-export function SetPasswordForm() {
+const REFUSED = "This page needs a fresh link from your email. Open the newest link and try again.";
+
+export function SetPasswordForm({ gateOk }: { gateOk: boolean }) {
   const [state, action, pending] = useActionState(setPassword, initial);
-  if (state.done === "no_access") {
-    return <p className="text-body text-text-faint">{state.error}</p>;
+  // The action's own answer wins over the page's gate: after an action that
+  // ended the session, the page re-renders with gateOk false, and the fixed
+  // message the action returned (never any input) is what the user must see.
+  if (state.done === "no_access" || !gateOk) {
+    return (
+      <p role={state.error ? "alert" : undefined} className="text-body text-text-faint">
+        {state.error ?? REFUSED}
+      </p>
+    );
   }
   return (
     <form action={action} className="flex flex-col gap-3" autoComplete="on">

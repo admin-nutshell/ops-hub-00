@@ -12,6 +12,7 @@ import {
   isSessionExpired,
   hardenCookieOptions,
   isAuthCookieName,
+  signInErrorLogFields,
   type AccessTokenClaims,
   type AuthConfig,
   type CookieOpts,
@@ -134,24 +135,41 @@ export async function validateSession(
 }
 
 /**
+ * Why a validated-claims read failed, for the N9 refusal log line. `stage` is
+ * a fixed word; `status`/`code` are the shape-checked HTTP status and GoTrue
+ * code only (signInErrorLogFields), never a message or any credential.
+ */
+export type ClaimsRead =
+  | { ok: true; userId: string; claims: AccessTokenClaims }
+  | {
+      ok: false;
+      stage: "no_stored_session" | "user_check_refused" | "claims_unreadable" | "thrown";
+      status: string;
+      code: string;
+    };
+
+/**
  * The validated session's user id and token claims, for the N9 gate (PR 4b).
  * Same rule as validateSession: claims are read only from an access token
- * that `getUser(token)` has just validated server-side. Any error → null.
+ * that `getUser(token)` has just validated server-side. Any failure is
+ * returned with its stage instead of a bare null.
  */
-export async function readValidatedClaims(
-  supabase: SupabaseClient
-): Promise<{ userId: string; claims: AccessTokenClaims } | null> {
+export async function readValidatedClaimsDetailed(supabase: SupabaseClient): Promise<ClaimsRead> {
   try {
     const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData.session?.access_token;
-    if (!token) return null;
-    const { data, error } = await supabase.auth.getUser(token);
-    if (error || !data.user) return null;
-    const claims = decodeJwtPayloadUnverified(token);
-    if (!claims || claims.sub !== data.user.id) return null;
-    return { userId: data.user.id, claims };
-  } catch {
-    return null;
+    const stored = sessionData.session?.access_token;
+    if (!stored) return { ok: false, stage: "no_stored_session", status: "-", code: "-" };
+    const { data, error } = await supabase.auth.getUser(stored);
+    if (error || !data.user) {
+      return { ok: false, stage: "user_check_refused", ...signInErrorLogFields(error) };
+    }
+    const claims = decodeJwtPayloadUnverified(stored);
+    if (!claims || claims.sub !== data.user.id) {
+      return { ok: false, stage: "claims_unreadable", status: "-", code: "-" };
+    }
+    return { ok: true, userId: data.user.id, claims };
+  } catch (err) {
+    return { ok: false, stage: "thrown", ...signInErrorLogFields(err) };
   }
 }
 

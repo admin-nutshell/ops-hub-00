@@ -1,0 +1,372 @@
+name: Diagnose dashboard auth logs and audit rows (read-only)
+
+# Read-only diagnostic for the staging dashboard's auth flow (ADR-0011).
+# CHANGES NOTHING. Two outputs, both filtered ON THE HOST / IN THE DATABASE
+# QUERY before anything reaches this (PUBLIC) repo's log:
+#
+#   L. The staging dashboard container's own log lines (last 6 hours) that
+#      carry the app's fixed-shape auth prefixes, e.g.
+#        [dashboard-auth] N9 gate refused: reason <r> stage <s> status <n> code <c> session_parts <n> marker present|absent
+#      (src/http/dashboardEmailLink.ts formatN9RefusalLine; web/lib/auth.ts).
+#      The pre-filter is `^[dashboard-auth] ` plus `^failed to get redirect
+#      response`, then a STRICT per-shape allowlist runs on the host. Every
+#      allowed shape was checked by reading the code that emits it: fixed
+#      words, a numeric status, a `[a-z0-9_]` GoTrue code, a numeric part
+#      count, or a fixed AUTH_AUDIT_ACTIONS name. A line that passes the
+#      pre-filter but matches no allowed shape is COUNTED, never printed. The
+#      Next.js `failed to get redirect response` line is printed only as that
+#      fixed phrase (the rest of the line is cut on the host: its tail is
+#      framework text the app does not control).
+#   D. audit_log rows for resource_type 'dashboard_auth' (last 6 hours), read
+#      as the ops_hub_app login with the project scope set. The query selects
+#      only action, payload reason, payload mode, a has-user boolean and the
+#      minute. It never selects a user id, email, token, IP or any other
+#      column; every output line is also checked against a strict shape and
+#      anything else is counted, not printed.
+#
+# Mechanism: SSH to the Coolify host (same key handling and host-derived
+# value validation as diagnose-dashboard-access-logs.yml); the DB login is
+# read from the staging dashboard app's Coolify env and masked (same pattern
+# as dashboard-auth-live-rls-tests.yml and dashboard-auth-enforce-staging.yml,
+# including the ops_hub_app role assertion; psql stderr is discarded because
+# a connection error can quote the DSN).
+#
+# PUBLIC LOG NOTICE: this repo is public, so the run log and job summary show
+# auth-event metadata to anyone: minute-level event times, outcome words and
+# numeric status/GoTrue codes, and per-action counts. No identities. DELETE
+# THE RUN (Actions -> the run -> Delete workflow run) after reading it.
+#
+# Verdict discipline: a failed read is UNKNOWN, never a clean result. "0 lines"
+# and "0 rows" are RECORDED facts with the caveats printed beside them, not
+# PASS. The job does not fail on UNKNOWN; read the summary table.
+#
+# Do NOT use diagnose-dashboard-staging.yml for this (it prints labels/logs).
+#
+# Safety: workflow_dispatch only (no pull_request trigger: the PR #570
+# lesson), contents: read, no third-party actions, a concurrency group, no
+# `${{ }}` expression inside any run block (secrets arrive through env),
+# 10-minute timeout, no inputs.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnose-dashboard-auth-logs
+  cancel-in-progress: false
+
+env:
+  COOLIFY_BASE: "https://coolify.inatechshell.ca/api/v1"
+  # ops-hub-dashboard-staging (pinned; same UUID as the other dashboard workflows)
+  DASHBOARD_UUID: "r14c3p7jzwo4wxyprd4yxyev"
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COOLIFY_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+    steps:
+      - name: Setup SSH key and helpers
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          : > "$RUNNER_TEMP/results.tsv"
+          : > "$RUNNER_TEMP/applines.txt"
+          : > "$RUNNER_TEMP/auditrows.txt"
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          # shellcheck shell=bash
+          # r: one remote command string (stdin closed).
+          r() {
+            ssh -n -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o BatchMode=yes \
+              -o LogLevel=ERROR -o ConnectTimeout=10 "haytham@${VPS_HOST}" "$@"
+          }
+          # rs <arg>: run the script on stdin remotely with one argument ($1).
+          rs() {
+            ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o BatchMode=yes \
+              -o LogLevel=ERROR -o ConnectTimeout=10 "haytham@${VPS_HOST}" bash -s -- "$1"
+          }
+          # res <id> <RECORDED|UNKNOWN> <detail>   (detail: no secrets)
+          res() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$RUNNER_TEMP/results.tsv"; }
+          LIB
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "$(r 'echo ok' 2>/dev/null)" = "ok" ]; then
+            echo "SSH_OK=yes" >> "$GITHUB_ENV"
+            echo "SSH to the Coolify host: ok"
+          else
+            echo "SSH_OK=no" >> "$GITHUB_ENV"
+            echo "SSH to the Coolify host: FAILED (the container-log item will be UNKNOWN)"
+          fi
+
+      - name: Container logs - fixed-shape auth lines, filtered on the host
+        run: |
+          set -uo pipefail
+          set +e
+          . "$RUNNER_TEMP/lib.sh"
+          if [ "${SSH_OK:-no}" != "yes" ]; then
+            res L1-container UNKNOWN "no SSH access to the Coolify host"
+            res L2-auth-lines UNKNOWN "no SSH access to the Coolify host"
+            exit 0
+          fi
+
+          # 1) Find the staging dashboard container(s). Count the RUNNING ones.
+          RUNNING=$(r "docker ps --filter name=${DASHBOARD_UUID} --format '{{.Names}}'" 2>/dev/null)
+          PS_RC=$?
+          if [ "$PS_RC" != 0 ]; then
+            res L1-container UNKNOWN "docker ps failed on the host: nothing can be concluded"
+            res L2-auth-lines UNKNOWN "container lookup failed"
+            exit 0
+          fi
+          VALID=""; N_RUN=0
+          while IFS= read -r CN; do
+            [ -n "$CN" ] || continue
+            if echo "$CN" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+              VALID="${VALID}${CN}"$'\n'; N_RUN=$((N_RUN+1))
+            fi
+          done <<< "$RUNNING"
+          echo "running staging dashboard containers matching the app UUID: ${N_RUN}"
+
+          STATE_NOTE="running"
+          if [ "$N_RUN" = 0 ]; then
+            # Staging auto-stops. A stopped container keeps its log, so fall
+            # back to the newest stopped one (docker ps -a lists newest first).
+            ALLN_ALL=$(r "docker ps -a --filter name=${DASHBOARD_UUID} --format '{{.Names}}'" 2>/dev/null)
+            if [ "$?" != 0 ]; then
+              res L1-container UNKNOWN "no container is running and docker ps -a itself failed: whether a stopped container exists is unknown"
+              res L2-auth-lines UNKNOWN "container lookup failed"
+              exit 0
+            fi
+            ALLN=$(printf '%s\n' "$ALLN_ALL" | head -1)
+            if echo "$ALLN" | grep -qE '^[A-Za-z0-9_.-]+$'; then
+              VALID="${ALLN}"$'\n'
+              STATE_NOTE="NOT running (newest stopped container's log used)"
+              echo "no running container: using the newest stopped one"
+            else
+              if [ -z "$ALLN" ]; then
+                res L1-container RECORDED "docker answered: no running or stopped container matches the staging dashboard app UUID"
+              else
+                res L1-container UNKNOWN "a stopped container exists but its name has an unexpected shape: not used"
+              fi
+              res L2-auth-lines UNKNOWN "no container to read"
+              exit 0
+            fi
+          fi
+
+          # 2) The on-host filter script. It prints "COUNTS <prefilter> <allowed>"
+          # then only the allowed lines. Nothing else leaves the host.
+          # ALLOW_RE: the one allowlist, applied on the host (inside the remote
+          # script) AND again on the runner. Digits appear only in the numeric
+          # status/part fields; GoTrue codes are letters and underscores only.
+          # The redirect phrase is only allowed in its already-redacted form.
+          ALLOW_RE='^(\[dashboard-auth\] (N9 gate refused: reason (no_session|no_marker|marker_mismatch|not_otp|stale|consumed|other) stage (ok|no_stored_session|user_check_refused|claims_unreadable|thrown|other) status ([0-9]{1,3}|-) code ([a-z_]{1,40}|-) session_parts ([0-9]{1,2}|-) marker (present|absent)|(sign-in unavailable|sign-in rejected|link check unavailable|credential update failed|recovery request not sent): status ([0-9]{1,3}|-) code ([a-z_]{1,40}|-)|link marker write failed|membership gate error \(denying\)|proxy could not create the auth client \(denying\)|credential re-check answered for a different user \(denying\)|audit insert failed for action auth\.[a-z_]{1,48}|audit write failed \(auth\.[a-z_]{1,48}\): pool unavailable)|failed to get redirect response \[rest of line withheld\])$'
+
+          # The on-host filter script. It prints "COUNTS <prefilter> <allowed>"
+          # then only the allowed lines. Nothing else leaves the host. ALLOW is
+          # prepended by the caller. C locale + grep -a: bytes, never characters,
+          # so an invalid byte or NUL cannot make a tool stop early or treat the
+          # input as binary and print nothing.
+          cat > "$RUNNER_TEMP/logs.sh" <<'REMOTE'
+          export LC_ALL=C
+          cn="$1"
+          out=$(docker logs --since 6h "$cn" 2>&1) || exit 3
+          pre=$(printf '%s\n' "$out" | grep -aE '^\[dashboard-auth\] |^failed to get redirect response' | cut -c1-300)
+          npre=$(printf '%s' "$pre" | grep -ac .)
+          red=$(printf '%s\n' "$pre" | awk '/^failed to get redirect response/{print "failed to get redirect response [rest of line withheld]"; next} {print}')
+          allowed=$(printf '%s\n' "$red" | grep -aE "$ALLOW")
+          nallow=$(printf '%s' "$allowed" | grep -ac .)
+          echo "COUNTS $npre $nallow"
+          printf '%s' "$allowed" | grep -a . | cut -c1-200 | tail -60
+          REMOTE
+
+          IDX=0; ANY_OK=0; ANY_BAD=0; TOT_PRE=0; TOT_ALLOW=0
+          while IFS= read -r CN; do
+            [ -n "$CN" ] || continue
+            IDX=$((IDX+1))
+            # State line: fixed shape only (status word + start timestamp).
+            ST=$(r "docker inspect ${CN} --format '{{.State.Status}} {{.State.StartedAt}}'" 2>/dev/null | head -1)
+            if echo "$ST" | grep -qE '^[a-z]+ [0-9T:.Z-]+$'; then
+              echo "container ${IDX}: ${ST}"
+            else
+              ST="unreadable"; echo "container ${IDX}: state unreadable"
+            fi
+            RAW=$({ printf 'ALLOW=%q\n' "$ALLOW_RE"; cat "$RUNNER_TEMP/logs.sh"; } | rs "$CN" 2>/dev/null)
+            RC=$?
+            HEAD=$(printf '%s\n' "$RAW" | head -1)
+            if [ "$RC" != 0 ] || ! echo "$HEAD" | grep -qE '^COUNTS [0-9]+ [0-9]+$'; then
+              echo "container ${IDX}: log read FAILED (rc=${RC})"
+              ANY_BAD=1
+              continue
+            fi
+            ANY_OK=1
+            P=$(echo "$HEAD" | awk '{print $2}'); A=$(echo "$HEAD" | awk '{print $3}')
+            # Defence in depth: the same allowlist again on the runner.
+            printf '%s\n' "$RAW" | tail -n +2 | LC_ALL=C grep -aE "$ALLOW_RE" > "$RUNNER_TEMP/one.txt"
+            A2=$(grep -ac . "$RUNNER_TEMP/one.txt")
+            WANT=$((A > 60 ? 60 : A))
+            [ "$A2" = "$WANT" ] || echo "container ${IDX}: runner-side allowlist dropped $((WANT-A2)) line(s) the host filter had let through"
+            TOT_PRE=$((TOT_PRE+P)); TOT_ALLOW=$((TOT_ALLOW+A))
+            echo "container ${IDX}: prefix matches=${P}, allowed shapes=${A}, withheld(other shape)=$((P-A))"
+            {
+              echo "--- container ${IDX} (${ST}) ---"
+              cat "$RUNNER_TEMP/one.txt"
+            } >> "$RUNNER_TEMP/applines.txt"
+          done <<< "$VALID"
+
+          echo "=== fixed-shape auth log lines, last 6h (host-filtered) ==="
+          cat "$RUNNER_TEMP/applines.txt"
+
+          if [ "$ANY_OK" = 0 ]; then
+            res L1-container UNKNOWN "found ${N_RUN} running container(s) but docker logs could not be read"
+            res L2-auth-lines UNKNOWN "log read failed: no conclusion"
+          else
+            res L1-container RECORDED "${N_RUN} running container(s) matching the app UUID; read: ${STATE_NOTE}$([ "$ANY_BAD" = 1 ] && echo '; at least one container log could NOT be read')"
+            res L2-auth-lines RECORDED "${TOT_ALLOW} line(s) in an allowed shape (shown below, newest 60 per container); $((TOT_PRE-TOT_ALLOW)) other-shape line(s) withheld. 0 lines is NOT proof of health: the app logs only on refusals/errors, the window is 6h, and a container started inside the window has a shorter log (start time above)."
+          fi
+
+      - name: Audit rows - dashboard_auth, last 6h, as the ops_hub_app login
+        run: |
+          set -uo pipefail
+          set +e
+          . "$RUNNER_TEMP/lib.sh"
+          umask 077
+          unk() { res D1-audit-rows UNKNOWN "$1"; exit 0; }
+
+          AUTH_H="$RUNNER_TEMP/coolify-auth.h"
+          printf 'Authorization: Bearer %s\n' "$COOLIFY_TOKEN" > "$AUTH_H"
+          HTTP=$(curl -s --max-time 30 -o "$RUNNER_TEMP/envs.json" -w '%{http_code}' \
+            -H @"$AUTH_H" -H "Accept: application/json" \
+            "$COOLIFY_BASE/applications/$DASHBOARD_UUID/envs")
+          rm -f "$AUTH_H"
+          [ "$HTTP" = "200" ] || { rm -f "$RUNNER_TEMP/envs.json"; unk "could not read the staging dashboard envs from Coolify (HTTP ${HTTP})"; }
+          LOGIN=$(jq -r '[.[] | select(.key=="OPS_HUB_APP_LOGIN_URL" and .is_preview==false) | .value][-1] // empty' "$RUNNER_TEMP/envs.json")
+          PID=$(jq -r '[.[] | select(.key=="POLLING_PROJECT_ID" and .is_preview==false) | .value][-1] // empty' "$RUNNER_TEMP/envs.json")
+          rm -f "$RUNNER_TEMP/envs.json"
+          [ -n "$LOGIN" ] || unk "OPS_HUB_APP_LOGIN_URL is absent on the staging dashboard"
+          [ -n "$PID" ] || unk "POLLING_PROJECT_ID is absent on the staging dashboard"
+          # Validate BEFORE any ::add-mask:: echo: a value with a newline or
+          # whitespace could inject a workflow command or defeat the mask.
+          case "$LOGIN" in *[[:space:]]*) unk "the DB login value contains whitespace: refusing to run" ;; esac
+          printf '%s' "$PID" | LC_ALL=C grep -qiE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+            || unk "POLLING_PROJECT_ID is not a uuid"
+
+          # Mask the DB password on its own (raw and URL-decoded), then the
+          # whole DSN and the project id, BEFORE anything else runs.
+          DBPW_RAW=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(new URL(process.env.LOGIN).password) } catch { }')
+          DBPW_DEC=$(LOGIN="$LOGIN" node -e 'try { process.stdout.write(decodeURIComponent(new URL(process.env.LOGIN).password)) } catch { }')
+          [ -n "$DBPW_RAW" ] || unk "the DB login is not a URL-form DSN with a password (cannot mask it; refusing to run)"
+          case "$DBPW_RAW$DBPW_DEC" in *[[:space:]]*) unk "the DB password decodes to whitespace: cannot mask it safely, refusing to run" ;; esac
+          echo "::add-mask::$DBPW_RAW"
+          [ -z "$DBPW_DEC" ] || echo "::add-mask::$DBPW_DEC"
+          echo "::add-mask::$LOGIN"
+          echo "::add-mask::$PID"
+          unset DBPW_RAW DBPW_DEC
+
+          command -v psql >/dev/null 2>&1 || { sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1; }
+          command -v psql >/dev/null 2>&1 || unk "psql could not be installed on the runner"
+
+          # The login must be a member of ops_hub_app with no superuser,
+          # BYPASSRLS or CREATEROLE. stderr discarded: a connection error can quote the DSN.
+          ROLE=$(psql "$LOGIN" -X -q -t -A -c "select rolsuper::text || ',' || rolbypassrls::text || ',' || rolcreaterole::text || ',' || pg_has_role(current_user, 'ops_hub_app', 'USAGE')::text from pg_roles where rolname = current_user" 2>/dev/null)
+          RC=$?
+          [ "$RC" = 0 ] || unk "could not connect with the DB login (details withheld from the public log)"
+          [ "$ROLE" = "false,false,false,true" ] || unk "the DB login is a superuser, bypasses RLS, can create roles, or does not inherit ops_hub_app: refusing to run"
+          echo "PASS DB login is a plain ops_hub_app member"
+
+          # Read-only, one transaction, rolled back. The project GUC is a
+          # transaction-local set_config (pooler-safe, no startup options).
+          # POLICY= is a visibility control: audit_log_select (tenant scoped)
+          # cannot show these rows (tenant_id is NULL), so they are visible only
+          # through an ops_hub_app SELECT policy for NULL-tenant rows in the
+          # caller's project (audit_log_select_platform, T-66). Without it,
+          # 0 rows would prove nothing.
+          SQL_F="$RUNNER_TEMP/audit.sql"
+          cat > "$SQL_F" <<'SQL'
+          begin read only;
+          \o /dev/null
+          select set_config('app.current_project', :'pid', true);
+          \o
+          select 'POLICY=' || count(*) from pg_policies
+            where schemaname = 'public' and tablename = 'audit_log'
+              and cmd in ('SELECT', 'ALL') and 'ops_hub_app' = any(roles)
+              and qual ilike '%tenant_id is null%';
+          select 'TOTAL=' || count(*) from audit_log
+            where resource_type = 'dashboard_auth' and created_at > now() - interval '6 hours';
+          select action, payload->>'reason' as reason, payload->>'mode' as mode, (resource_id is not null) as has_user, date_trunc('minute', created_at) as at
+            from audit_log
+            where resource_type = 'dashboard_auth' and created_at > now() - interval '6 hours'
+            order by created_at desc limit 50;
+          rollback;
+          SQL
+          OUT=$(psql "$LOGIN" -X -q -t -A -F '|' -v ON_ERROR_STOP=1 -v pid="$PID" -f "$SQL_F" 2>/dev/null)
+          RC=$?
+          rm -f "$SQL_F"
+          [ "$RC" = 0 ] || unk "the audit query failed (details withheld from the public log; likely no SELECT on audit_log for this login)"
+
+          POLICY=$(printf '%s\n' "$OUT" | sed -n 's/^POLICY=\([0-9][0-9]*\)$/\1/p' | head -1)
+          TOTAL=$(printf '%s\n' "$OUT" | sed -n 's/^TOTAL=\([0-9][0-9]*\)$/\1/p' | head -1)
+          [ -n "$POLICY" ] && [ -n "$TOTAL" ] || unk "the audit query answered in an unexpected shape"
+
+          # Only strictly shaped row lines are kept: action|reason|mode|t-or-f|minute.
+          printf '%s\n' "$OUT" \
+            | LC_ALL=C grep -aE '^auth\.[a-z_]{1,48}\|[a-z_]{0,48}\|[a-z_]{0,48}\|(t|f)\|[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}([+-][0-9]{2}(:[0-9]{2})?)?$' \
+            > "$RUNNER_TEMP/auditrows.txt"
+          SHOWN=$(grep -c . "$RUNNER_TEMP/auditrows.txt")
+          RAWROWS=$(printf '%s\n' "$OUT" | grep -vE '^(POLICY|TOTAL)=' | grep -c .)
+
+          echo "=== audit rows, dashboard_auth, last 6h: action | reason | mode | has_user | minute ==="
+          cat "$RUNNER_TEMP/auditrows.txt"
+          echo "=== counts by action (shown rows) ==="
+          cut -d'|' -f1 "$RUNNER_TEMP/auditrows.txt" | sort | uniq -c
+
+          if [ "$POLICY" = 0 ]; then
+            res D1-audit-rows UNKNOWN "no ops_hub_app SELECT policy for NULL-tenant rows was found, so RLS hides dashboard_auth rows from this login: ${TOTAL} visible is NOT the real count and 0 proves nothing. These rows need a service_role read (Supabase SQL Editor) or a policy change."
+          elif [ "$((RAWROWS-SHOWN))" != 0 ]; then
+            res D1-audit-rows RECORDED "RLS policy for NULL-tenant rows present (POLICY=${POLICY}); ${TOTAL} row(s) in the window, ${SHOWN} shown (limit 50), $((RAWROWS-SHOWN)) line(s) withheld because they were not in the expected shape"
+          else
+            res D1-audit-rows RECORDED "RLS policy for NULL-tenant rows present (POLICY=${POLICY}), so absence is real as seen by this login; ${TOTAL} row(s) in the window, ${SHOWN} shown (limit 50). Actors are never selected; has_user only says a user id was recorded."
+          fi
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Dashboard auth logs and audit rows (read-only)"
+            echo
+            echo "Staging dashboard app UUID \`${DASHBOARD_UUID}\` | window: last 6 hours | $(date -u +%Y-%m-%dT%H:%MZ)"
+            echo
+            echo "| Item | Verdict | Detail |"
+            echo "|---|---|---|"
+            if [ -s "$RUNNER_TEMP/results.tsv" ]; then
+              awk -F'\t' '{printf "| %s | **%s** | %s |\n", $1, $2, $3}' "$RUNNER_TEMP/results.tsv"
+            else
+              echo "| (none) | **UNKNOWN** | no result was recorded |"
+            fi
+            echo
+            echo "### Container log lines (fixed shapes only, host-filtered)"
+            echo '```'
+            if [ -s "$RUNNER_TEMP/applines.txt" ]; then cat "$RUNNER_TEMP/applines.txt"; else echo "(none)"; fi
+            echo '```'
+            echo
+            echo "### Audit rows (action | reason | mode | has_user | minute)"
+            echo '```'
+            if [ -s "$RUNNER_TEMP/auditrows.txt" ]; then cat "$RUNNER_TEMP/auditrows.txt"; else echo "(none)"; fi
+            echo '```'
+            echo
+            echo "This run's log is public auth-event metadata (minute-level times, outcome codes): delete the run after reading it."
+            echo
+            echo "RECORDED = a plain fact, not a pass/fail. UNKNOWN = a read failed or cannot be trusted: never read it as clean."
+            echo "Not verified here: lines the app did not log, lines older than 6 hours or lost to a container restart, the Next.js \`failed to get redirect response\` text beyond its fixed phrase (withheld on purpose), and any user identity (never selected)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/results.tsv" 2>/dev/null || true
+
+      - name: Remove the SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519
