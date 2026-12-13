@@ -30,3 +30,12 @@ export const DASHBOARD_TENANT_ID =
 // reasoning as resolveWriteScope.
 export const DASHBOARD_PRODUCT_ID =
   process.env.DASHBOARD_PRODUCT_ID ?? "8bafa6a6-4d80-4983-89bc-e536d3dba672";
+
+// The products this dashboard may SHOW on the Products home (read-only). The
+// server — never the client — decides this list. Today it is exactly the one
+// pinned product, because ops_hub_app has no "list all products" path under
+// RLS (products_select is `id = current_product_id()`); when a second product
+// is onboarded this is the one place that grows (e.g. from a server-side
+// membership lookup). The switcher's ?product= value can only choose among
+// these entries — see resolveSelectedProduct in src/metrics/productsHome.ts.
+export const DASHBOARD_VISIBLE_PRODUCT_IDS: readonly string[] = [DASHBOARD_PRODUCT_ID];
