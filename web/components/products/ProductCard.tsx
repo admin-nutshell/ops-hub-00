@@ -25,7 +25,7 @@ const STATE_LABEL: Record<string, string> = {
 
 function NotAvailable({ what }: { what: string }) {
   return (
-    <p className="text-[13px] text-text-muted">
+    <p className="text-meta text-text-muted">
       {what} not available yet in this environment (its table is not set up here).
     </p>
   );
@@ -43,8 +43,8 @@ function Stat({
   const color = emphasis && value > 0 ? (emphasis === "critical" ? "text-critical" : "text-warn") : "text-text";
   return (
     <div className="rounded-lg bg-surface-raised px-3 py-2">
-      <div className={`font-mono text-[22px] font-semibold tabular-nums ${color}`}>{value}</div>
-      <div className="text-[12px] text-text-muted">{label}</div>
+      <div className={`font-mono text-stat font-semibold tabular-nums ${color}`}>{value}</div>
+      <div className="text-meta text-text-muted">{label}</div>
     </div>
   );
 }
@@ -72,22 +72,22 @@ export function ProductCard({ product }: { product: ProductSummary }) {
   return (
     <article
       aria-labelledby={headingId}
-      className="flex flex-col gap-4 rounded-xl border border-border bg-surface p-[22px] shadow-card"
+      className="flex flex-col gap-5 rounded-xl border border-border bg-surface p-[22px] shadow-card"
     >
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 id={headingId} className="text-[20px] font-[700]">
+          <h2 id={headingId} className="text-heading font-[700]">
             {product.name}
           </h2>
           {product.repos.available ? (
             product.repos.value.length === 0 ? (
-              <p className="mt-1 text-[13px] text-text-muted">No repository connected.</p>
+              <p className="mt-1 text-meta text-text-muted">No repository connected.</p>
             ) : (
               <ul className="mt-1 flex flex-col gap-0.5">
                 {product.repos.value.map((repo) => (
                   <li
                     key={repo.repoFullName}
-                    className="font-mono text-[12.5px] break-all text-text-muted"
+                    className="font-mono text-meta break-all text-text-muted"
                   >
                     {repo.repoFullName}
                     <span className="text-text-faint">
@@ -100,7 +100,7 @@ export function ProductCard({ product }: { product: ProductSummary }) {
               </ul>
             )
           ) : (
-            <p className="mt-1 text-[13px] text-text-muted">Repository list not available yet.</p>
+            <p className="mt-1 text-meta text-text-muted">Repository list not available yet.</p>
           )}
         </div>
         <StatusChip tone="neutral">
@@ -109,7 +109,7 @@ export function ProductCard({ product }: { product: ProductSummary }) {
       </header>
 
       <section aria-label="Findings" className="flex flex-col gap-2">
-        <h3 className="text-[12px] font-[650] tracking-[0.06em] text-text-muted uppercase">
+        <h3 className="text-label font-[650] tracking-[0.06em] text-text-muted uppercase">
           Findings
         </h3>
         {findings === null ? (
@@ -130,13 +130,13 @@ export function ProductCard({ product }: { product: ProductSummary }) {
               ) : null}
             </div>
             {findings.total > 0 ? (
-              <p className="text-[12.5px] text-text-muted">
+              <p className="text-meta text-text-muted">
                 {Object.entries(findings.byState)
                   .map(([state, n]) => `${n} ${STATE_LABEL[state] ?? state}`)
                   .join(" · ")}
               </p>
             ) : (
-              <p className="text-[12.5px] text-text-muted">
+              <p className="text-meta text-text-muted">
                 No findings recorded yet. This is not proof of a clean scan.
               </p>
             )}
@@ -145,11 +145,11 @@ export function ProductCard({ product }: { product: ProductSummary }) {
       </section>
 
       <section aria-label="Fix attempts and draft pull requests" className="flex flex-col gap-2">
-        <h3 className="text-[12px] font-[650] tracking-[0.06em] text-text-muted uppercase">
+        <h3 className="text-label font-[650] tracking-[0.06em] text-text-muted uppercase">
           Fixes
         </h3>
         {product.fixAttempts.available ? (
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(110px,1fr))] gap-2">
             <Stat label="Fix attempts in flight" value={product.fixAttempts.value.inFlight} />
             <Stat
               label="Fix attempts failed"
@@ -165,7 +165,7 @@ export function ProductCard({ product }: { product: ProductSummary }) {
           <NotAvailable what="Fix attempts are" />
         )}
         {product.pullRequests.available ? (
-          <p className="text-[13px]">
+          <p className="text-meta">
             <StatusChip tone={product.pullRequests.value.draft > 0 ? "warn" : "neutral"}>
               {product.pullRequests.value.draft === 0
                 ? "No draft PRs opened yet"
@@ -178,14 +178,14 @@ export function ProductCard({ product }: { product: ProductSummary }) {
       </section>
 
       <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border-soft pt-3">
-        <div className="flex flex-col gap-0.5 text-[12.5px] text-text-muted">
+        <div className="flex flex-col gap-0.5 text-meta text-text-muted">
           <span>{lastTime(product.lastRepoInspection, "Repo last inspected")}</span>
           <span>{lastTime(latestFinding, "Latest finding update")}</span>
           <span>AI cost: not split by product yet (see project-wide total above)</span>
         </div>
         <Link
           href="/findings"
-          className="inline-flex min-h-[36px] items-center rounded-lg border border-border bg-surface px-3 text-[12.5px] font-[600] text-text hover:bg-surface-raised"
+          className="inline-flex min-h-[36px] items-center rounded-lg border border-border bg-surface px-3 text-meta font-[600] text-text hover:bg-surface-raised"
         >
           Open findings
         </Link>

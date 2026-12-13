@@ -35,8 +35,8 @@ export async function gatePage(): Promise<React.ReactNode | null> {
 function Notice({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <main className="mx-auto flex max-w-[480px] flex-col gap-3 px-8 pt-24">
-      <h1 className="text-[17px] font-[650]">{title}</h1>
-      <p className="text-[14px] text-text-faint">{children}</p>
+      <h1 className="text-page font-[650]">{title}</h1>
+      <p className="text-body text-text-faint">{children}</p>
     </main>
   );
 }

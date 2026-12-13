@@ -85,7 +85,7 @@ export async function ProductsHome({ requestedProduct }: { requestedProduct: str
     return (
       <>
         {switcher}
-        <div role="alert" className="rounded-xl border border-critical/40 bg-critical/[0.12] p-5 text-sm shadow-card">
+        <div role="alert" className="rounded-xl border border-critical/40 bg-critical/[0.12] p-5 text-body shadow-card">
           <p className="font-[650] text-critical">That product is not available to this dashboard.</p>
           <p className="mt-1 text-text-muted">
             Pick one from the switcher above, or{" "}
@@ -154,7 +154,7 @@ export async function ProductsHome({ requestedProduct }: { requestedProduct: str
       </section>
 
       {unavailableCount > 0 ? (
-        <div className="rounded-xl border border-warn/40 bg-warn/[0.12] p-4 text-sm">
+        <div className="rounded-xl border border-warn/40 bg-warn/[0.12] p-4 text-body">
           <span className="font-[650] text-warn">
             {unavailableCount} product{unavailableCount === 1 ? "" : "s"} could not be read.
           </span>{" "}
@@ -165,7 +165,7 @@ export async function ProductsHome({ requestedProduct }: { requestedProduct: str
       ) : null}
 
       {shown.length === 0 ? (
-        <p className="rounded-xl border border-border bg-surface p-5 text-sm text-text-muted shadow-card">
+        <p className="rounded-xl border border-border bg-surface p-5 text-body text-text-muted shadow-card">
           No products to show yet.
         </p>
       ) : (
