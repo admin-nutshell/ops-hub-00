@@ -67,4 +67,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4 # pin: SHA required before production
+        uses: actions/deploy-pages@v5 # pin: SHA required before production
