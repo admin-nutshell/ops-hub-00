@@ -1,8 +1,13 @@
 version: 2
 updates:
-  # Root package (pnpm workspace member ".")
+  # pnpm workspace: root (".") and web/ share ONE root pnpm-lock.yaml, so both
+  # directories must be handled by a single entry. Separate per-directory
+  # entries produce web/ PRs that edit web/package.json but not the lockfile,
+  # and CI's --frozen-lockfile then fails.
   - package-ecosystem: "npm"
-    directory: "/"
+    directories:
+      - "/"
+      - "/web"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -10,20 +15,6 @@ updates:
       - "dependencies"
     # Group minor/patch bumps to keep PR volume manageable; majors stay
     # individual so they get real review, not a batch rubber-stamp.
-    groups:
-      minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
-  # web/ pnpm workspace member (separate tsconfig, per CLAUDE.md)
-  - package-ecosystem: "npm"
-    directory: "/web"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
     groups:
       minor-and-patch:
         update-types:
