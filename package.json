@@ -22,19 +22,19 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
-    "prettier": "^3.10.2",
+    "prettier": "^3.10.3",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.75.0",
+    "typescript-eslint": "^8.76.0",
     "vitest": "^4.1.10"
   },
   "dependencies": {
-    "@sentry/node": "^11.26.0",
-    "@supabase/supabase-js": "^2.120.0",
+    "@sentry/node": "^11.27.0",
+    "@supabase/supabase-js": "^2.120.1",
     "adm-zip": "0.6.1",
     "diff": "9.0.0",
-    "inngest": "^4.27.0",
+    "inngest": "^4.28.0",
     "langfuse-node": "^3.39.2",
     "pg": "^8.23.1"
   }
