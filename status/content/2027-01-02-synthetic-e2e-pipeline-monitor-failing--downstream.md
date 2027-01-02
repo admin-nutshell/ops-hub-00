@@ -1,6 +1,6 @@
 ---
 Title: "Synthetic E2E pipeline monitor failing — downstream chain broken (T-98)"
-date: 2027-01-02T04:08:02Z
+date: 2027-01-02T12:56:17Z
 resolved: false
 severity: disrupted
 affected:
